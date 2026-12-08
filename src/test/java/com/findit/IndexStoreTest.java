@@ -66,4 +66,68 @@ class IndexStoreTest {
         assertNotNull(loaded);
         // May have entries from prior state — just verify it doesn't throw
     }
+
+    @Test void constructorCreatesMissingParentDir() {
+        File nested = new File(System.getProperty("java.io.tmpdir"), "findit_phase0_" + System.nanoTime() + "/sub");
+        nested.mkdirs();
+        File dbFile = new File(nested, "nested.db");
+        // ensure parent absent
+        dbFile.getParentFile().delete();
+        assertFalse(dbFile.getParentFile().exists());
+        IndexStore s = new IndexStore("jdbc:sqlite:" + dbFile.getAbsolutePath());
+        assertNotNull(s);
+        assertTrue(dbFile.getParentFile().exists(), "parent dir should be created");
+        // basic round-trip
+        s.save(List.of(new FileEntry("x.txt", "/x.txt", 1, 1L, false)));
+        assertEquals(1, s.load().size());
+        s.close();
+    }
+
+    @Test void streamingRebuildBuildsFtsAndRestoresTriggers() {
+        store.save(List.of(new FileEntry("old.txt", "/old/old.txt", 1, 1L, false)));
+
+        store.beginRebuild();
+        store.insertBatch(List.of(
+                new FileEntry("report.pdf", "/docs/report.pdf", 10, 2L, false),
+                new FileEntry("photo.png",  "/pics/photo.png",  20, 3L, false)));
+        store.finishRebuild();
+
+        assertEquals(2, store.count());
+        assertEquals(0, store.load().stream().filter(e -> e.name().equals("old.txt")).count());
+
+        // The FTS table must be rebuilt after bulk loading.
+        java.util.List<String> hits = new java.util.ArrayList<>();
+        store.streamFts("report", (name, path, size, modified, isDir) -> { hits.add(name); return true; });
+        assertEquals(List.of("report.pdf"), hits);
+
+        // Triggers must be restored so later single upserts stay searchable.
+        store.upsert(new FileEntry("fresh.txt", "/new/fresh.txt", 5, 4L, false));
+        java.util.List<String> fresh = new java.util.ArrayList<>();
+        store.streamFts("fresh", (name, path, size, modified, isDir) -> { fresh.add(name); return true; });
+        assertEquals(List.of("fresh.txt"), fresh);
+    }
+
+    @Test void abortRebuildKeepsPreviousIndex() {
+        store.save(List.of(new FileEntry("keep.txt", "/keep/keep.txt", 1, 1L, false)));
+
+        store.beginRebuild();
+        store.insertBatch(List.of(new FileEntry("staged.txt", "/staged/staged.txt", 2, 2L, false)));
+        store.abortRebuild();
+
+        assertEquals(1, store.count());
+        assertEquals("/keep/keep.txt", store.load().get(0).path());
+    }
+
+    @Test void deleteUnderRemovesSubtree() {
+        String s = java.io.File.separator;
+        store.save(List.of(
+                new FileEntry("a.txt", s + "root" + s + "a.txt", 1, 1L, false),
+                new FileEntry("b.txt", s + "root" + s + "sub" + s + "b.txt", 2, 2L, false),
+                new FileEntry("c.txt", s + "other" + s + "c.txt", 3, 3L, false)
+        ));
+        store.deleteUnder(s + "root");
+        List<FileEntry> loaded = store.load();
+        assertEquals(1, loaded.size());
+        assertEquals(s + "other" + s + "c.txt", loaded.get(0).path());
+    }
 }

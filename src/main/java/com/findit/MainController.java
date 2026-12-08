@@ -2,6 +2,7 @@ package com.findit;
 
 import com.findit.engine.*;
 import com.findit.model.FileEntry;
+import com.findit.persistence.IndexStore;
 import com.findit.ui.AppTheme;
 import com.findit.ui.SettingsController;
 import com.findit.util.GlobalHotkeyManager;
@@ -71,7 +72,7 @@ public class MainController {
     // ── Engine refs ───────────────────────────────────────────────────────────
     private FileIndexer fileIndexer;
     private SearchEngine searchEngine;
-    private FileIndex fileIndex;
+    private IndexStore indexStore;
     private GlobalHotkeyManager hotkeyManager;
 
     /**
@@ -105,12 +106,12 @@ public class MainController {
     // ── Dependency injection (called from Main.java) ──────────────────────────
     public void init(Stage stage, Scene scene,
                      FileIndexer fileIndexer, SearchEngine searchEngine,
-                     FileIndex fileIndex, GlobalHotkeyManager hotkeyManager) {
+                     IndexStore indexStore, GlobalHotkeyManager hotkeyManager) {
         this.primaryStage = stage;
         this.scene = scene;
         this.fileIndexer = fileIndexer;
         this.searchEngine = searchEngine;
-        this.fileIndex    = fileIndex;
+        this.indexStore   = indexStore;
         this.hotkeyManager = hotkeyManager;
         wireEngine();
     }
@@ -190,9 +191,10 @@ public class MainController {
                 int idx = getIndex();
                 if (idx < 0 || getTableView() == null || idx >= getTableView().getItems().size()) {
                     setGraphic(null);
+                    setText(null);
                     return;
                 }
-                
+
                 FileEntry e = getTableView().getItems().get(idx);
                 setText(item);
 
@@ -245,7 +247,9 @@ public class MainController {
             @Override protected void updateItem(Long item, boolean empty) {
                 super.updateItem(item, empty);
                 if (empty || item == null) { setText(null); return; }
-                FileEntry e = getTableView().getItems().get(getIndex());
+                int idx = getIndex();
+                if (idx < 0 || getTableView() == null || idx >= getTableView().getItems().size()) { setText(null); return; }
+                FileEntry e = getTableView().getItems().get(idx);
                 setText(e.formattedSize());
                 setStyle("-fx-alignment: CENTER_RIGHT; -fx-text-fill: #2E2E52;");
             }
@@ -351,11 +355,14 @@ public class MainController {
             stateLabel.setText("Scanning: " + brief);
         }));
 
-        fileIndexer.onDone(() -> Platform.runLater(() -> {
-            setSpinner(false);
-            updateIndexCount(fileIndex.size());
-            stateLabel.setText("Watching (" + String.format("%,d", fileIndex.size()) + " files)");
-        }));
+        // Count off the FX thread so the UI never waits on the database.
+        fileIndexer.onDone(() -> java.util.concurrent.CompletableFuture
+                .supplyAsync(() -> indexStore == null ? 0L : indexStore.count())
+                .thenAccept(cnt -> Platform.runLater(() -> {
+                    setSpinner(false);
+                    updateIndexCount((int) Math.min(Integer.MAX_VALUE, cnt));
+                    stateLabel.setText("Watching (" + String.format("%,d", cnt) + " files)");
+                })));
     }
 
     private void scheduleSearch() {
@@ -472,9 +479,7 @@ public class MainController {
         Platform.runLater(() -> stateLabel.setText(text));
     }
 
-    public void updateIndexCount(int count) {
-        Platform.runLater(() -> indexCountLabel.setText(String.format("%,d files indexed", count)));
-    }
+    public void updateIndexCount(int count) { Platform.runLater(() -> indexCountLabel.setText(String.format("%,d files indexed", count))); }
 
     public void setSpinner(boolean visible) {
         Platform.runLater(() -> {

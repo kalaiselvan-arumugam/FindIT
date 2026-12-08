@@ -1,107 +1,415 @@
 # FindIT 🔍
 
-FindIT is a high-performance, pure Java desktop file search engine. Inspired by tools like *Everything*, it indexes your computer's hard drives to provide instant, millisecond-level exact-match and regex search capabilities across millions of files.
+**Instant file search for Windows — a disk-backed, SQLite-powered Everything alternative written in Java.**
 
-Built using Java 17 and JavaFX 21, FindIT requires no JNI (Java Native Interface) or native Windows dependencies, utilizing advanced concurrent algorithms to achieve bare-metal file parsing speeds.
+FindIT keeps an index of every file and folder on your drives and answers typed queries in milliseconds without ever loading the whole index into RAM. The UI is JavaFX 21, the index is SQLite with an FTS5 trigram full-text table, and the whole application ships as a single runnable JAR.
+
+[![Java](https://img.shields.io/badge/Java-17%2B-orange.svg)](https://adoptium.net/)
+[![JavaFX](https://img.shields.io/badge/JavaFX-21-blue.svg)](https://openjfx.io/)
+[![SQLite](https://img.shields.io/badge/SQLite-3.45-003B57.svg)](https://www.sqlite.org/)
+[![License](https://img.shields.io/badge/License-Apache%202.0-green.svg)](LICENSE)
+[![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey.svg)](#platform-support)
 
 ---
 
-## 🚀 Architecture Workflow
+## Table of contents
 
-The system is built on a concurrent, multi-threaded MVC architecture with a pure backend engine that operates independently of the JavaFX User Interface.
+- [Features](#features)
+- [Quick start](#quick-start)
+- [Search syntax](#search-syntax)
+- [Keyboard and mouse](#keyboard-and-mouse)
+- [Settings reference](#settings-reference)
+- [Architecture](#architecture)
+- [How the index works](#how-the-index-works)
+- [Project layout](#project-layout)
+- [Building](#building)
+- [Testing](#testing)
+- [Troubleshooting](#troubleshooting)
+- [Known limitations](#known-limitations)
+- [License](#license)
 
-```mermaid
-graph TD
-    %% Core Components
-    SQLite[(SQLite Database)]
-    DiskDrive[(Windows File System)]
+---
 
-    subgraph "Core Engine (Background Threads)"
-        DriveMonitor[Drive Monitor]
-        FileIndexer[File Indexer Scanner]
-        FileWatcher[File System Watcher]
-        IndexStore[Index Data Store]
-        SearchEngine[/Search Engine Pattern Matcher/]
-        FileIndex[In-Memory File Index Snapshot]
-    end
+## Features
 
-    subgraph "JavaFX UI Thread"
-        MainController[Main UI Controller]
-        TableView[Search Results Table]
-        AsyncIconLoader[ForkJoinPool Async Icon Fetcher]
-    end
+### Indexing
+- **Full-drive crawl** of every readable root returned by the OS (`C:\`, `D:\`, mounted volumes under `/media`, `/mnt`, `/Volumes` on non-Windows).
+- **Streaming, bounded-memory builds** — entries are flushed to SQLite in 20,000-row batches inside a single transaction, so a 2M-file scan never buffers the index in the heap.
+- **One-pass FTS rebuild** — FTS sync triggers are dropped for the duration of the load and the trigram index is rebuilt in a single pass at commit, which is far cheaper than per-row trigger writes.
+- **Atomic rebuilds** — a cancelled or failed scan rolls the transaction back and the previous index keeps serving results.
+- **Live drive detection** — a 5-second poll picks up newly attached drives (indexed incrementally) and drops entries for removed ones.
+- **Real-time watching** — `WatchService` with the Windows `FILE_TREE` modifier tracks create/delete/modify events, coalescing them in 200 ms batches; a watcher overflow triggers a full re-index.
+- **Excluded paths** — configure prefixes (e.g. `C:\Windows`, `D:\node_modules`) that are skipped during scans.
 
-    %% Workflows
-    DriveMonitor --> |Detects New USB/Drive| FileIndexer
-    FileWatcher --> |Real-time Create/Delete/Move| FileIndex
-    DiskDrive --> |Full Recursive Scan| FileIndexer
-    
-    FileIndexer --> |Background Index Build| FileIndex
-    FileIndex <--> |Reads/Writes persistency| IndexStore
-    IndexStore --> |Saves/Loads 1M+ files| SQLite
+### Searching
+- **Incremental, debounced queries** — results update while you type (default 150 ms debounce).
+- **Progressive rendering** — the first 20 matches are pushed to the table immediately, then the complete result set replaces it.
+- **FTS5 acceleration** — a single plain term of 3+ characters is answered by the trigram index; filters, wildcards, regex and multi-term OR queries fall back to a streaming full scan.
+- **Zero-allocation matching** — plain terms are matched with `String.regionMatches`, so no per-candidate lowercase copies are created.
+- **Case, whole-word, path and regex toggles**, plus the query prefixes below.
+- **Sortable columns** — Name, Path, Size, Date Modified.
+- **Context actions** — open, open containing folder, copy path, copy name.
+- **Result cap** — the status bar shows the match count and elapsed time, and marks the list as `(capped)` when it hits the 5,000-row UI limit.
 
-    %% Search workflow
-    MainController --> |Keyword Keypress| SearchEngine
-    SearchEngine --> |Scans 1M+ Strings| FileIndex
-    SearchEngine --> |Returns Matches| MainController
-    MainController --> TableView
-    TableView --> |Lazy UI Scroll Event| AsyncIconLoader
-    AsyncIconLoader --> |Native OS Icons| TableView
+### Interface
+- Frameless dark/light window with custom title bar (drag, double-click to maximise).
+- Native file-type icons fetched off the FX thread, cached in a 200-entry LRU so icon memory stays flat.
+- System tray icon with **Open**, **Re-index** and **Exit**; optional start-minimized mode.
+- Global hotkey (default `CTRL+SHIFT+F`) to summon the window from anywhere on Windows.
+- Settings dialog with General, Exclusions and About pages, persisted through `java.util.prefs`.
+
+---
+
+## Quick start
+
+### Requirements
+
+| Requirement | Version |
+|---|---|
+| JDK | 17 or newer (built and tested with JDK 21) |
+| Maven | 3.6+ |
+| OS | Windows 10/11 recommended; macOS and Linux run with reduced watching support |
+
+No separate JavaFX or SQLite installation is needed — the required native libraries ship inside the built JAR.
+
+### Build the fat JAR
+
+```bash
+git clone https://github.com/kalaiselvan-arumugam/FindIT.git
+cd FindIT
+mvn clean package -P fatjar
+```
+
+The shaded application is written to `target/FindIT-1.0-fat.jar` (about 28 MB, containing JavaFX, the SQLite JDBC driver, JNA and ControlsFX).
+
+### Run
+
+```bash
+java -jar target/FindIT-1.0-fat.jar
+```
+
+On first launch the index is empty, so FindIT starts a full scan of all drives automatically and shows progress in the status bar. Subsequent launches open the existing index and go straight to watching.
+
+The JAR does not impose a heap limit on its own; to reproduce the tuned defaults, pass them explicitly:
+
+```bash
+java -Xmx512m -Xms128m -XX:+UseG1GC -jar target/FindIT-1.0-fat.jar
+```
+
+### Run from source (development)
+
+```bash
+mvn javafx:run
+```
+
+This uses the `javafx-maven-plugin` with the JVM options from `pom.xml` (`-Xmx512m`, `-Xms128m`, G1GC, 100 ms max pause, string deduplication) and hot-compiles on each run.
+
+---
+
+## Search syntax
+
+Everything is case-insensitive unless **Aa** is enabled. Terms separated by spaces must **all** match a file (AND); the pipe character splits the query into alternative groups (OR).
+
+| Syntax | Meaning | Example |
+|---|---|---|
+| `word` | Substring of the file or folder **name** | `report` |
+| `"two words"` | The quoted phrase is kept as one term | `"annual report"` |
+| `a b` | Both terms must match (AND) | `invoice pdf` |
+| `a \| b` | Either group may match (OR) | `invoice \| receipt` |
+| `!term` | Exclude anything containing `term` | `java !test` |
+| `*.txt`, `report?.pdf` | Shell wildcards, matched against the whole name | `*.log`, `IMG_????.jpg` |
+| `ext:pdf` | Filter by extension | `ext:pdf` |
+| `ext:pdf,docx` | Any of several extensions | `ext:jpeg,jpg,png` |
+| `size:>10mb` | Size filter (`<` or `>`, units `k`/`kb`, `m`/`mb`, `g`/`gb`) | `size:>500mb` |
+| `size:<2kb` | Files smaller than 2 KB | `size:<2kb` |
+| `path:D:\docs` | Substring match against the full path | `path:C:\Users\me\Downloads` |
+| `path:D:\docs,E:\media` | Any of several paths | `path:D:\docs,E:\media` |
+| `re:^IMG_\d+\.jpg$` | Regular expression (overrides the rest of the pipeline) | `re:^test[0-9]+\.txt$` |
+
+Notes:
+
+- Wildcards match the **entire** name, so `*.txt` matches `notes.txt` but not `notes.txt.bak`.
+- A `size:` filter applies to files only; directories are excluded from that query.
+- `path:` forces the term to be tested against the full path even when the **Path** toggle is off.
+- The **Path** toggle (`Alt+P`) makes *every* plain term match against the full path instead of just the name.
+- `re:` and the **Regex** toggle (`.*`, `Alt+R`) compile once per query; invalid patterns are reported and produce no matches.
+- Prefixes and quoted phrases can be combined: `ext:log path:D:\dev !node_modules size:>1mb`.
+
+### Example queries
+
+```
+report                          files with "report" in the name
+"quarterly report"              the exact phrase
+*.pdf | *.docx                  PDFs or Word documents
+ext:jpg, png path:C:\Pictures    images under a folder
+size:>1gb !backup               big files outside backups
+re:^20\d\d-\d\d-\d\d.*\.log$    date-prefixed logs
 ```
 
 ---
 
-## ⚡ Technical Highlights
+## Keyboard and mouse
 
-Scanning millions of files in milliseconds requires highly optimized architecture. FindIT achieves extreme efficiency through the following core design pillars:
-
-### 1. Zero-Allocation String Matching
-To process queries against an index of millions of files without triggering Garbage Collection (GC) pauses, FindIT utilizes zero-allocation `String.regionMatches()`. Instead of creating lowercased duplicate objects dynamically, the engine scans the raw characters in the original file names directly in memory. This eliminates millions of heap allocations, reducing search time down to single-digit milliseconds (O(1) memory overhead).
-
-### 2. Upfront Regex Compilation
-When utilizing complex patterns or wildcards (`*.exe`), the engine translates the query into a Java Regular Expression. Rather than repetitively recompiling the regex string grammar during the inner file iteration loop, FindIT compiles the state machine into an immutable, highly optimized Pattern object exactly once before execution. 
-
-### 3. Virtual TableView Capping
-Pushing unchecked datasets onto a virtualized JavaFX `TableView` forces the main UI thread to compute extensive layout mathematics, potentially blocking the render pipeline. FindIT implements an algorithmic flow limit on UI pushes without restricting the actual background search size. The user receives thousands of instantaneous results populated smoothly through virtualized lazy-loading.
-
-### 4. Non-Blocking Native Icon Fetching
-Retrieving native OS icons (e.g., embedded Windows executable icons) is notoriously thread-blocking. FindIT delegates these API queries to a robust `CompletableFuture` ForkJoinPool. To safeguard the JavaFX Application Thread from `runLater` cascades, strictly validated cell-lifecycle checks are executed before graphics assignment, supplemented by an optional "Raw Mode" (Settings > Appearance) to disable icons entirely for maximum throughput.
-
-### 5. Atomic Background Re-Indexing
-FindIT maintains a continuous, uninterrupted user experience even during a full re-scan. When a new drive is detected or a full systemic scan is requested, an isolated background thread builds a complete shadow index. Your current data loaded from the local `SQLite` database remains entirely searchable. The active index is only atomically swapped via `CopyOnWriteArrayList` mechanisms upon total successful completion of the background scan.
+| Input | Action |
+|---|---|
+| Type in the search field | Search after the debounce interval |
+| `Alt+C` | Toggle Match Case |
+| `Alt+W` | Toggle Whole Word |
+| `Alt+P` | Toggle Search in Full Path |
+| `Alt+R` | Toggle Regular Expression |
+| `Ctrl+Shift+F` | Global hotkey — show and focus the window (Windows only, configurable) |
+| Double-click a row | Open the file or folder |
+| Right-click a row | Open / Open Containing Folder / Copy Path / Copy Name |
+| Double-click the title bar | Maximise or restore |
+| Click ✕ | Exit (or hide to the tray when **Start Minimized** is on) |
 
 ---
 
-## 🛠 Features & Search Syntax
+## Settings reference
 
-**Basic Search:**
-*   Type `java` to match files or folders containing the string *java*.
-*   Matches are case-insensitive by default.
+Open the gear button in the toolbar. Values are stored in the Java preferences node `com/findit` (the Windows registry on Windows) and take effect immediately after **Save**.
 
-**Toggle Buttons (Right side of search bar):**
-*   **Aa**: Match Case exactly.
-*   **" "**: Whole Word exact bounds.
-*   **\\**: Match against the absolute File Path, not just the file name.
-*   **.***: Enable raw Java Regular Expressions.
+| Setting | Default | Description |
+|---|---|---|
+| Theme | `dark` | Switches between the dark and light stylesheets. |
+| Show File Icons | on | Native file-type icons. Turning it off removes icon lookups entirely, which is the fastest mode for huge result lists. |
+| Max Results | `100000` | Upper bound passed to the engine. The table itself renders at most 5,000 rows per query. |
+| Debounce (ms) | `150` | Delay after the last keystroke before a search fires. |
+| Real-Time Watching | on | Watches index roots for create/delete/modify events. When off, the index only changes on a manual re-index. |
+| Enable Global Hotkey | on | Registers the system-wide shortcut. |
+| Key Combination | `CTRL+SHIFT+F` | Modifiers `CTRL`/`ALT`/`SHIFT`/`WIN` plus a key — a letter, digit, `SPACE`, `ENTER`, `TAB`, `ESC`, `F1`–`F12`. |
+| Start Minimized | off | Launches straight to the system tray instead of showing the window. |
+| Excluded Paths | empty | Prefixes skipped during scans, one per line in the dialog (stored comma-separated). |
 
-**Prefix Commands:**
-*   `ext:png` or `ext:docx,pdf` to filter explicitly by file extensions.
-*   `path:C:\Users` to limit the search scope to a specific path.
-*   `re:^test[0-9]+\.txt$` to execute an overriding Regex query anywhere in the pipeline.
-*   `-` (Exclude): type `-temp` or `-AppData` to strictly eliminate matches.
+There is also an `indexRoots` preference (comma-separated list) that is not yet exposed in the dialog. It narrows **which roots the watcher registers**; a full re-index still walks every detected drive.
 
 ---
 
-## 👨‍💻 Compilation & Execution
+## Architecture
 
-FindIT utilizes Java 17 and Apache Maven.
+```mermaid
+graph TD
+    SQLite[(SQLite index<br/>~/.findit/index.db)]
+    DiskDrive[(File system)]
 
-1.  **Clone the Repository**
-2.  **Build the Fat JAR**
-    ```bash
-    mvn clean package -P fatjar -DskipTests
-    ```
-3.  **Run the Application locally**
-    ```bash
-    java -jar target/FindIT-1.0-fat.jar
-    ```
+    subgraph Engine["Core engine (background threads)"]
+        DriveMonitor[Drive monitor<br/>5s poll]
+        FileIndexer[File indexer<br/>walkFileTree]
+        FileWatcher[File system watcher<br/>WatchService]
+        IndexStore[Index store<br/>single synchronized connection]
+        SearchEngine[Search engine<br/>query parser + matcher]
+    end
+
+    subgraph UI["JavaFX application thread"]
+        MainController[Main controller]
+        TableView[Results table]
+        IconLoader[Async icon loader<br/>200-entry LRU]
+        SettingsUI[Settings dialog]
+    end
+
+    DiskDrive --> FileIndexer
+    DriveMonitor -->|new drive| FileIndexer
+    DriveMonitor -->|removed drive| IndexStore
+    FileIndexer -->|20k-row batches| IndexStore
+    FileWatcher -->|upsert / deleteUnder| IndexStore
+    IndexStore <--> SQLite
+    MainController -->|debounced query| SearchEngine
+    SearchEngine -->|FTS5 match or full scan| IndexStore
+    SearchEngine -->|first 20, then final set| MainController
+    MainController --> TableView
+    TableView --> IconLoader
+    SettingsUI --> MainController
+```
+
+### Threading model
+
+| Thread | Responsibility |
+|---|---|
+| JavaFX Application Thread | UI only. All engine callbacks are marshalled back with `Platform.runLater`. |
+| `findit-startup` | Opens the database, reports the entry count, starts the watcher and schedules the first index. |
+| `findit-indexer` | Single-threaded executor; one full crawl at a time, cancelled cooperatively through interruption. |
+| `findit-watcher` | Blocks on the `WatchService`, applies events in 200 ms batches. |
+| `findit-drive-monitor` | Polls mounted roots every 5 seconds. |
+| `findit-search` | Single-threaded executor; superseded queries are cancelled and ignored via a generation counter. |
+| `findit-hotkey` | Windows message poll for the registered global hotkey. |
+| `CompletableFuture` pool | Native icon extraction per file extension. |
+
+Only one thread ever touches the SQLite connection: every `IndexStore` method is `synchronized`, and the search writer streams rows through a visitor instead of building a list of millions of objects.
+
+---
+
+## How the index works
+
+### Storage
+
+The index is a single SQLite database at `~/.findit/index.db`:
+
+```sql
+CREATE TABLE file_index (
+    path     TEXT PRIMARY KEY,
+    name     TEXT NOT NULL,
+    size     INTEGER,          -- bytes, -1 for directories
+    modified INTEGER,          -- epoch millis
+    is_dir   INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX idx_name ON file_index(name COLLATE NOCASE);
+
+CREATE VIRTUAL TABLE file_index_fts USING fts5(
+    path, name,
+    content='file_index', content_rowid='rowid',
+    tokenize='trigram'
+);
+```
+
+- The FTS table is an **external-content** table over `file_index`, kept in sync by `AFTER INSERT`, `AFTER DELETE` and `AFTER UPDATE` triggers.
+- The connection runs with `journal_mode=WAL`, `synchronous=NORMAL`, a 64 MB page cache, `temp_store=MEMORY` and a 256 MB mmap window — chosen for fast bulk writes without risking corruption on power loss.
+- `path` is the primary key, so re-indexing a file updates the existing row rather than duplicating it.
+
+### Full rebuild
+
+1. `beginRebuild()` opens one write transaction, drops the three FTS triggers and empties `file_index`.
+2. `walkFileTree` streams entries and every 20,000 records calls `insertBatch()`, which executes a JDBC batch inside that same transaction. Heap use is bounded by the batch, not by the number of files.
+3. On completion `finishRebuild()` runs `INSERT INTO file_index_fts(file_index_fts) VALUES('rebuild')` — one linear pass over the table — commits, and restores the triggers.
+4. If the scan was cancelled, `abortRebuild()` rolls back, so the old index is never left half-written.
+
+Incremental work (a new drive, or a watcher event) uses `upsertBatch()`/`upsert()` instead, committing in small transactions so the triggers keep FTS current.
+
+### Search path
+
+1. The raw query is tokenised (quotes respected, `|` splitting OR groups) and `!term` tokens are pulled out as exclusions.
+2. Each remaining term is compiled **once** into a `CompiledTerm`: regex, wildcard pattern, extension pattern, size filter or literal.
+3. `extractFtsTerm()` decides whether the query can use FTS. It does so only for a single OR group containing one plain term of at least 3 characters with no wildcards, filters or `re:` prefix. Otherwise `streamAll()` scans the table.
+4. Rows stream through a visitor that applies the matcher and stops as soon as the result limit is reached or a newer query supersedes the current one.
+5. The first 20 hits are delivered early for instant feedback; the final list and elapsed time follow.
+
+---
+
+## Project layout
+
+```
+FindIT/
+├── pom.xml                       Maven build, JavaFX plugin, fatjar profile
+├── LICENSE                       Apache License 2.0
+├── README.md
+└── src/
+    ├── main/java/com/findit/
+    │   ├── Launcher.java         Non-Application entry point (see Building)
+    │   ├── Main.java             JavaFX lifecycle, tray, startup sequence, wiring
+    │   ├── MainController.java   Main window controller: search bar, table, icons, menu
+    │   ├── model/
+    │   │   └── FileEntry.java    Immutable record for one indexed path
+    │   ├── engine/
+    │   │   ├── DriveMonitor.java Root detection and hot-plug polling
+    │   │   ├── FileIndexer.java  Recursive crawl, batched writes, cancellation
+    │   │   ├── FileWatcher.java  WatchService loop and incremental updates
+    │   │   └── SearchEngine.java Query parsing, term compilation, streaming search
+    │   ├── persistence/
+    │   │   └── IndexStore.java   SQLite schema, FTS, rebuild/upsert/stream APIs
+    │   ├── ui/
+    │   │   ├── AppTheme.java     Stylesheet loading
+    │   │   └── SettingsController.java  Settings dialog logic
+    │   └── util/
+    │       ├── GlobalHotkeyManager.java  JNA RegisterHotKey wrapper
+    │       ├── SearchQuery.java  Parsed query record
+    │       ├── Settings.java     Preferences-backed settings
+    │       └── WildcardMatcher.java  `*`/`?` → compiled regex
+    ├── main/resources/com/findit/
+    │   ├── icons/app-icon.png
+    │   ├── styles/{dark,light}.css
+    │   └── ui/{MainWindow,SettingsDialog}.fxml
+    └── test/java/com/findit/
+        ├── DriveMonitorTest.java
+        ├── FileWatcherTest.java
+        ├── IndexStoreTest.java
+        ├── SearchEngineTest.java
+        └── WildcardMatcherTest.java
+```
+
+---
+
+## Building
+
+### Maven goals
+
+| Command | Output |
+|---|---|
+| `mvn clean package` | `target/FindIT-1.0.jar` (thin JAR, needs the dependency classpath) |
+| `mvn clean package -P fatjar` | `target/FindIT-1.0-fat.jar` (self-contained, ~28 MB) |
+| `mvn clean package -P fatjar -DskipTests` | Same, skipping the test run |
+| `mvn test` | Runs the JUnit 5 suites |
+| `mvn javafx:run` | Launches the app with the tuned JVM flags |
+
+### The `fatjar` profile
+
+`maven-shade-plugin` bundles every runtime dependency and writes the result outside the normal artifact name so both JARs can coexist. It excludes signature files (`META-INF/*.SF`, `*.DSA`, `*.RSA`) and `module-info.class` (several JavaFX modules would otherwise clash), merges `META-INF/services` so the SQLite JDBC driver is discoverable, and sets `Main-Class` to `com.findit.Launcher`.
+
+### Why `Launcher`?
+
+A class that directly extends `Application` is checked for JavaFX *modules* before it loads, which fails with *"JavaFX runtime components are missing"* when JavaFX is only on the classpath. `Launcher` does not extend `Application`; it just calls `Main.main()`, so `java -jar` works without module flags.
+
+The `Unsupported JavaFX configuration: classes were loaded from 'unnamed module'` warning at startup is expected for a shaded JAR and does not affect behaviour.
+
+---
+
+## Testing
+
+```bash
+mvn test
+```
+
+40 JUnit 5 tests cover the engine and persistence layers, including:
+
+| Suite | Tests | Focus |
+|---|---|---|
+| `SearchEngineTest` | 21 | Query parsing, AND/OR/exclusion semantics, wildcards, `ext:`/`size:`/`path:`/`re:` filters, toggles |
+| `IndexStoreTest` | 8 | Schema creation, upserts, deletes, streaming, FTS rebuild, abort keeping the previous index |
+| `WildcardMatcherTest` | 7 | `*`/`?` translation, escaping, case sensitivity |
+| `FileWatcherTest` | 3 | Event batching and index updates |
+| `DriveMonitorTest` | 1 | Root detection |
+
+Tests run against temporary SQLite databases; they never touch your real index.
+
+---
+
+## Troubleshooting
+
+| Symptom | Cause and fix |
+|---|---|
+| Window opens but stays empty after the first scan | The initial crawl is still running — watch the status bar (`Scanning: …`). A scan of several million files takes a few minutes; the log prints `Index rebuild committed` and `Indexing complete: N entries` when it finishes. |
+| Search returns nothing and the count is 0 | The index is empty. Press **Re-index**, or delete `~/.findit/index.db` and restart to force a clean rebuild. |
+| `JavaFX runtime components are missing` | Run the fat JAR (`java -jar target/FindIT-1.0-fat.jar`), not the thin `FindIT-1.0.jar`. |
+| `RegisterHotKey failed … key may be in use` | Another application owns that combination. Change it in **Settings → Global Hotkey**. |
+| High memory use | Disable **Show File Icons**, lower **Max Results**, and launch with an explicit cap: `java -Xmx512m -jar target/FindIT-1.0-fat.jar`. |
+| Slow first launch after an upgrade | The index schema or FTS table is rebuilt; subsequent launches are fast. |
+| Non-Windows platform | Global hotkey and `FILE_TREE` watching are unavailable; FindIT falls back to re-indexing every 5 minutes. |
+
+Logs are written to the console through SLF4J simple logging (`-Dorg.slf4j.simpleLogger.defaultLogLevel=debug` for detail).
+
+---
+
+## Known limitations
+
+- **Names and paths only** — file *contents* are not indexed; `file_index_fts` covers the path and name columns.
+- **One term can use FTS** — OR, wildcard, filter-only and regex queries stream the whole table, which is correct but slower on multi-million-row indexes.
+- **Result list is capped** at 5,000 rows per query regardless of the `Max Results` setting, to keep the JavaFX table responsive.
+- **Directory sizes** are not computed (`—` in the Size column).
+- **Global hotkey is Windows-only** (JNA `RegisterHotKey`).
+- **Watching is coarse on non-Windows** systems: 5-minute scheduled re-indexing instead of file-system events.
+- **Exclusions apply to scans**; a file created inside an excluded folder by the watcher is still recorded if the folder itself is watched.
+
+---
+
+## Contributing
+
+1. Fork the repository and create a branch from `dev`.
+2. Build with `mvn clean package -P fatjar` and make sure `mvn test` passes.
+3. Keep engine classes free of JavaFX imports — the backend is meant to be UI-agnostic.
+4. Open a pull request describing the change and the behaviour it affects.
+
+---
+
+## License
+
+Released under the [Apache License 2.0](LICENSE).
+
+Inspired by [Everything](https://www.voidtools.com/) by voidtools.

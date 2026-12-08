@@ -9,24 +9,11 @@ import java.nio.file.Path;
 import java.util.*;
 import java.util.concurrent.*;
 
-/**
- * Auto-detects mounted drives/volumes and polls for new/removed removable media.
- *
- * <p>Cross-platform:
- * <ul>
- *   <li>Windows — scans {@code File.listRoots()} (all drive letters, including USB)</li>
- *   <li>Linux   — scans {@code File.listRoots()} + children of {@code /media} and {@code /mnt}</li>
- *   <li>macOS   — scans {@code File.listRoots()} + children of {@code /Volumes}</li>
- * </ul>
- *
- * <p>Polls every {@value #POLL_SECONDS} seconds; on change triggers incremental re-index.
- */
 public class DriveMonitor {
 
     private static final Logger LOG = LoggerFactory.getLogger(DriveMonitor.class);
     private static final int POLL_SECONDS = 5;
 
-    private final FileIndex fileIndex;
     private final FileIndexer fileIndexer;
     private final IndexStore indexStore;
 
@@ -37,29 +24,24 @@ public class DriveMonitor {
         return t;
     });
 
-
-
-    public DriveMonitor(FileIndex fileIndex, FileIndexer fileIndexer, IndexStore indexStore) {
-        this.fileIndex   = fileIndex;
+    public DriveMonitor(FileIndexer fileIndexer, IndexStore indexStore) {
         this.fileIndexer = fileIndexer;
-        this.indexStore  = indexStore;
+        this.indexStore = indexStore;
     }
 
-    /** Returns all readable root paths on this platform right now. */
     public static List<String> detectAllRoots() {
         List<String> roots = new ArrayList<>();
         for (File f : File.listRoots()) {
             if (f.exists() && f.canRead()) roots.add(f.getAbsolutePath());
         }
         if (!isWindows()) {
-            addChildren(roots, "/media");    // Linux removable
-            addChildren(roots, "/mnt");      // Linux manual mounts
-            addChildren(roots, "/Volumes");  // macOS
+            addChildren(roots, "/media");
+            addChildren(roots, "/mnt");
+            addChildren(roots, "/Volumes");
         }
         return roots;
     }
 
-    /** Start monitoring. Seeds known roots from the detected set at time of call. */
     public void start() {
         knownRoots.addAll(detectAllRoots());
         LOG.info("DriveMonitor started — tracking {} roots", knownRoots.size());
@@ -68,20 +50,18 @@ public class DriveMonitor {
 
     public void stop() { scheduler.shutdownNow(); }
 
-    // ── internals ─────────────────────────────────────────────────────────────
+    public void removeRoot(String rootPath) { removeRootFromIndex(rootPath); }
 
     private void poll() {
         List<String> current = detectAllRoots();
 
-        // New drives
         for (String root : current) {
-            if (knownRoots.add(root)) {              // add() returns true if newly inserted
+            if (knownRoots.add(root)) {
                 LOG.info("New drive detected: {}", root);
-                fileIndexer.indexRoot(Path.of(root)); // incremental — does NOT clear existing
+                if (fileIndexer != null) fileIndexer.indexRoot(Path.of(root));
             }
         }
 
-        // Removed drives
         Set<String> removed = new HashSet<>(knownRoots);
         removed.removeAll(current);
         for (String root : removed) {
@@ -92,16 +72,9 @@ public class DriveMonitor {
     }
 
     private void removeRootFromIndex(String rootPath) {
-        // Snapshot to avoid modification during iteration
-        List<String> toRemove = new ArrayList<>();
-        for (var entry : fileIndex.getAll()) {
-            if (entry.path().startsWith(rootPath)) toRemove.add(entry.path());
-        }
-        for (String path : toRemove) {
-            fileIndex.remove(path);
-            indexStore.delete(path);
-        }
-        LOG.info("Removed {} entries for drive {}", toRemove.size(), rootPath);
+        // IndexStore handles prefix deletion
+        if (indexStore != null) indexStore.deleteUnder(rootPath);
+        LOG.info("Removed entries for drive {}", rootPath);
     }
 
     private static void addChildren(List<String> roots, String base) {

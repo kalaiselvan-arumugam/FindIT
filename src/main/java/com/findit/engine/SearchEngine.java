@@ -1,6 +1,7 @@
 package com.findit.engine;
 
 import com.findit.model.FileEntry;
+import com.findit.persistence.IndexStore;
 import com.findit.util.SearchQuery;
 import com.findit.util.WildcardMatcher;
 import javafx.application.Platform;
@@ -15,18 +16,16 @@ import java.util.regex.Pattern;
 import java.util.regex.PatternSyntaxException;
 
 /**
- * Parses raw query strings and executes fast in-memory searches against
- * {@link FileIndex}. Search runs on a background thread; in-flight searches
- * are cancelled when a new query arrives.
+ * Parses raw query strings and executes searches against the disk-backed
+ * {@link IndexStore}. Only candidate rows are streamed into RAM.
  */
 public class SearchEngine {
 
     private static final Logger LOG = LoggerFactory.getLogger(SearchEngine.class);
     private static final String REGEX_PREFIX = "re:";
 
-    private final FileIndex fileIndex;
+    private final IndexStore indexStore;
 
-    // Single-thread executor — searches are sequential, no need for a pool.
     private final ExecutorService executor = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "findit-search");
         t.setDaemon(true);
@@ -35,24 +34,10 @@ public class SearchEngine {
 
     private Future<?> inFlight;
 
-    /**
-     * Generation counter replaces AtomicBoolean cancelled.
-     * Incrementing before each search makes stale callbacks identify themselves
-     * and self-discard without a race window.
-     */
     private final AtomicLong generation = new AtomicLong(0);
 
-    public SearchEngine(FileIndex fileIndex) { this.fileIndex = fileIndex; }
+    public SearchEngine(IndexStore indexStore) { this.indexStore = indexStore; }
 
-    // ── Public API ────────────────────────────────────────────────────────────
-
-    /**
-     * Submit an async search.
-     * Results are delivered via two Platform.runLater calls:
-     *   1. A preview of the first 20 matches (instant feedback to the user).
-     *   2. The complete result list once the full scan finishes.
-     * If a newer search supersedes this one, neither callback fires.
-     */
     public void search(String rawQuery, boolean matchCase, boolean wholeWord,
                        boolean matchPath, boolean regexMode, int maxResults,
                        BiConsumer<List<FileEntry>, Long> onResult) {
@@ -79,30 +64,32 @@ public class SearchEngine {
                     return;
                 }
 
-                // Take a plain-array snapshot once — avoids lock contention inside the stream
-                FileEntry[] snapshot = fileIndex.snapshot();
+                List<FileEntry> results = new ArrayList<>(Math.min(1000, 64));
+                final boolean[] previewSent = {false};
 
-                List<FileEntry> results = new ArrayList<>(Math.min(1000, snapshot.length / 100 + 1));
-                boolean previewSent = false;
+                String ftsTerm = extractFtsTerm(query, regexMode);
 
-                for (FileEntry entry : snapshot) {
-                    if (Thread.currentThread().isInterrupted() || generation.get() != myGen) break;
-                    if (matches(entry, query, compiledExcludes, compiledOrGroups)) {
+                IndexStore.EntryVisitor visitor = (name, path, size, modified, isDir) -> {
+                    if (Thread.currentThread().isInterrupted() || generation.get() != myGen) return false;
+                    if (matches(name, path, size, isDir, query, compiledExcludes, compiledOrGroups)) {
+                        FileEntry entry = new FileEntry(name, path, size, modified, isDir);
                         results.add(entry);
-                        // Deliver first 20 results immediately so the UI is not blank
-                        if (!previewSent && results.size() == 20) {
+                        if (!previewSent[0] && results.size() == 20) {
                             final List<FileEntry> preview = new ArrayList<>(results);
                             if (generation.get() == myGen) {
                                 long duration = System.currentTimeMillis() - startTime;
                                 runSafe(() -> onResult.accept(preview, duration));
                             }
-                            previewSent = true;
+                            previewSent[0] = true;
                         }
-                        if (results.size() >= maxResults) break;
+                        if (results.size() >= maxResults) return false;
                     }
-                }
+                    return true;
+                };
 
-                // Deliver full results
+                if (ftsTerm != null) indexStore.streamFts(ftsTerm, visitor);
+                else indexStore.streamAll(visitor);
+
                 if (generation.get() == myGen) {
                     final List<FileEntry> full = results;
                     long duration = System.currentTimeMillis() - startTime;
@@ -119,11 +106,30 @@ public class SearchEngine {
         try {
             Platform.runLater(r);
         } catch (IllegalStateException e) {
-            r.run(); // Fallback for headless tests
+            r.run();
         }
     }
 
-    // ── Query Parsing (unchanged) ─────────────────────────────────────────────
+    private String extractFtsTerm(SearchQuery query, boolean regexMode) {
+        if (regexMode) return null;
+        if (query.orGroups().size() != 1) return null;
+        for (List<String> group : query.orGroups()) {
+            for (String tok : group) {
+                String t = tok.trim();
+                if (t.isEmpty()) continue;
+                String low = t.toLowerCase();
+                if (low.startsWith("re:") || low.startsWith("ext:") || low.startsWith("size:")
+                        || low.startsWith("path:") || low.startsWith("!")) continue;
+                if (t.contains("*") || t.contains("?")) continue;
+                if (t.startsWith("\"") && t.endsWith("\"") && t.length() > 2)
+                    t = t.substring(1, t.length() - 1);
+                if (t.length() >= 3) return t;
+            }
+        }
+        return null;
+    }
+
+    // ── Query Parsing ─────────────────────────────────────────────────────────
 
     public SearchQuery parseQuery(String raw, boolean matchCase, boolean wholeWord,
                                   boolean matchPath, boolean regexMode) {
@@ -172,30 +178,31 @@ public class SearchEngine {
 
     // ── Search Execution ──────────────────────────────────────────────────────
 
-    private boolean matches(FileEntry entry, SearchQuery query,
+    private boolean matches(String name, String path, long size, boolean isDir,
+                            SearchQuery query,
                             List<CompiledTerm> excludes,
                             List<List<CompiledTerm>> orGroups) {
         boolean globalMatchPath = query.matchPath();
 
         for (CompiledTerm ex : excludes) {
-            if (ex.matches(entry, globalMatchPath)) return false;
+            if (ex.matches(name, path, size, isDir, globalMatchPath)) return false;
         }
         if (orGroups.isEmpty()) return true;
 
         for (List<CompiledTerm> group : orGroups) {
-            if (groupMatches(group, entry, globalMatchPath)) return true;
+            if (groupMatches(group, name, path, size, isDir, globalMatchPath)) return true;
         }
         return false;
     }
 
-    private boolean groupMatches(List<CompiledTerm> terms, FileEntry entry, boolean globalMatchPath) {
+    private boolean groupMatches(List<CompiledTerm> terms, String name, String path, long size, boolean isDir, boolean globalMatchPath) {
         for (CompiledTerm term : terms) {
-            if (!term.matches(entry, globalMatchPath)) return false;
+            if (!term.matches(name, path, size, isDir, globalMatchPath)) return false;
         }
         return true;
     }
 
-    // ── CompiledTerm (unchanged except regexError field for future UI use) ────
+    // ── CompiledTerm ──────────────────────────────────────────────────────────
 
     static class CompiledTerm {
         final Pattern pattern;
@@ -291,17 +298,17 @@ public class SearchEngine {
             this.regexError = err;
         }
 
-        boolean matches(FileEntry entry, boolean globalMatchPath) {
+        boolean matches(String name, String path, long size, boolean isDir, boolean globalMatchPath) {
             if (isSizeFilter) {
-                if (entry.isDirectory()) return false;
-                return sizeGreater ? entry.size() >= sizeThreshold : entry.size() <= sizeThreshold;
+                if (isDir) return false;
+                return sizeGreater ? size >= sizeThreshold : size <= sizeThreshold;
             }
 
-            String target = (globalMatchPath || forcePathMatch) ? entry.path() : entry.name();
+            String target = (globalMatchPath || forcePathMatch) ? path : name;
 
             if (forcePathMatch && multiPaths != null) {
                 for (String p : multiPaths) {
-                    boolean pMatches = matchCase ? (wholeWord ? containsWholeWordExact(target, p) : target.contains(p)) 
+                    boolean pMatches = matchCase ? (wholeWord ? containsWholeWordExact(target, p) : target.contains(p))
                                                  : (wholeWord ? containsWholeWordIgnoreCase(target, p) : containsIgnoreCase(target, p));
                     if (pMatches) return true;
                 }

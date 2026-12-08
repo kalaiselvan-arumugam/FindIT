@@ -27,16 +27,10 @@ import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executors;
 
-/**
- * JavaFX Application entry point for FindIT.
- * All heavy work (index load, watcher start, re-index) is performed
- * on daemon background threads; the FX thread is never blocked.
- */
 public class Main extends Application {
 
     private static final Logger LOG = LoggerFactory.getLogger(Main.class);
 
-    private FileIndex fileIndex;
     private IndexStore indexStore;
     private FileWatcher fileWatcher;
     private FileIndexer fileIndexer;
@@ -50,18 +44,14 @@ public class Main extends Application {
     public void start(Stage stage) throws Exception {
         this.primaryStage = stage;
 
-        // ── Build engine objects ───────────────────────────────────────────
-        fileIndex    = new FileIndex();
         indexStore   = new IndexStore();
-        // Break circular dependency: create both, then wire together via setters
-        fileWatcher  = new FileWatcher(fileIndex, indexStore);
-        fileIndexer  = new FileIndexer(fileIndex, indexStore);
+        fileWatcher  = new FileWatcher(indexStore);
+        fileIndexer  = new FileIndexer(indexStore);
         fileWatcher.setIndexer(fileIndexer);
         fileIndexer.setFileWatcher(fileWatcher);
-        driveMonitor = new DriveMonitor(fileIndex, fileIndexer, indexStore);
-        searchEngine = new SearchEngine(fileIndex);
+        driveMonitor = new DriveMonitor(fileIndexer, indexStore);
+        searchEngine = new SearchEngine(indexStore);
 
-        // ── Load FXML + show window immediately ────────────────────────────
         FXMLLoader loader = new FXMLLoader(getClass().getResource("/com/findit/ui/MainWindow.fxml"));
         Parent root = loader.load();
         Scene scene = new Scene(root, 1200, 720);
@@ -74,7 +64,6 @@ public class Main extends Application {
         stage.setMinHeight(480);
         loadIcon(stage);
 
-        // Handle close via tray
         stage.setOnCloseRequest(e -> {
             if (Settings.get().startMinimized() && SystemTray.isSupported()) {
                 e.consume();
@@ -88,15 +77,14 @@ public class Main extends Application {
             LOG.info("Starting minimized to system tray");
         } else {
             stage.show();
+            stage.centerOnScreen();
         }
 
-        // ── Wire controller ────────────────────────────────────────────────
         controller = loader.getController();
         hotkeyManager = new GlobalHotkeyManager(this::showWindow);
-        controller.init(stage, scene, fileIndexer, searchEngine, fileIndex, hotkeyManager);
+        controller.init(stage, scene, fileIndexer, searchEngine, indexStore, hotkeyManager);
         controller.setStateLabel("Loading index…");
 
-        // ── Non-blocking startup sequence ──────────────────────────────────
         CompletableFuture.runAsync(this::startupSequence,
                 Executors.newSingleThreadExecutor(r -> {
                     Thread t = new Thread(r, "findit-startup");
@@ -104,41 +92,30 @@ public class Main extends Application {
                     return t;
                 }));
 
-        // ── System tray + hotkey ───────────────────────────────────────────
         setupSystemTray(stage);
         hotkeyManager.apply();
     }
 
-    /** Non-blocking startup: load SQLite → start watcher → auto-reindex if empty. */
     private void startupSequence() {
         try {
-            // 1. Load persisted index
-            List<com.findit.model.FileEntry> loaded = indexStore.load();
-            fileIndex.addAll(loaded);
-            LOG.info("Loaded {} entries from SQLite", loaded.size());
+            long loaded = indexStore.count();
+            LOG.info("Loaded {} entries from SQLite", loaded);
 
             Platform.runLater(() -> {
-                controller.updateIndexCount(fileIndex.size());
-                controller.setStateLabel(loaded.isEmpty() ? "Starting first-time index…" : "Ready");
+                controller.updateIndexCount((int) Math.min(Integer.MAX_VALUE, loaded));
+                controller.setStateLabel(loaded == 0 ? "Starting first-time index…" : "Ready");
             });
 
-            // 2. Start file watcher (always-on for entire app lifetime)
             if (Settings.get().watcherEnabled()) {
-                List<String> dirs = fileIndex.getAllDirectoryPaths();
-                fileWatcher.start(dirs.isEmpty()
-                        ? getDefaultRootDirs()  // at minimum watch roots
-                        : dirs);
+                fileWatcher.start(List.of());
                 Platform.runLater(() -> controller.setStateLabel("Watching"));
             }
 
-            // 3. If no previous index exists or it's suspiciously small (interrupted first run),
-            //    trigger a fresh index automatically.
-            if (loaded.size() < 1000) {
+            if (loaded < 1000) {
                 Platform.runLater(() -> controller.setSpinner(true));
                 fileIndexer.reindex();
             }
 
-            // 4. Start drive monitor to watch for newly inserted USBs
             driveMonitor.start();
 
         } catch (Exception e) {
@@ -147,16 +124,9 @@ public class Main extends Application {
         }
     }
 
-    /** Returns string list of root directories for initial watcher seed. */
-    private List<String> getDefaultRootDirs() {
-        return DriveMonitor.detectAllRoots();
-    }
-
-    // ── System Tray ───────────────────────────────────────────────────────────
-
     private void setupSystemTray(Stage stage) {
         if (!SystemTray.isSupported()) return;
-        Platform.setImplicitExit(false); // keep app alive when window hidden
+        Platform.setImplicitExit(false);
 
         try {
             SystemTray tray = SystemTray.getSystemTray();
