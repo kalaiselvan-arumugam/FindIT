@@ -54,6 +54,7 @@ FindIT keeps an index of every file and folder on your drives and answers typed 
 
 ### Interface
 - Frameless dark/light window with custom title bar (drag, double-click to maximise).
+- Fixed 30 px result rows, so a list of 5,000 matches scrolls smoothly. The row font size and cell padding live in one file, `styles/base.css`, and load before the theme; `UiLayoutTest` fails if that padding no longer fits the row.
 - Native file-type icons fetched off the FX thread, cached in a 200-entry LRU so icon memory stays flat.
 - System tray icon with **Open**, **Re-index** and **Exit**; optional start-minimized mode.
 - Global hotkey (default `CTRL+SHIFT+F`) to summon the window from anywhere on Windows.
@@ -333,13 +334,15 @@ FindIT/
     │       └── WildcardMatcher.java  `*`/`?` → compiled regex
     ├── main/resources/com/findit/
     │   ├── icons/app-icon.png
-    │   ├── styles/{dark,light}.css
+    │   ├── styles/base.css      Result-row font size and cell padding, shared by both themes
+    │   ├── styles/{dark,light}.css  Colours only
     │   └── ui/{MainWindow,SettingsDialog}.fxml
     └── test/java/com/findit/
         ├── DriveMonitorTest.java
         ├── FileWatcherTest.java
         ├── IndexStoreTest.java
         ├── SearchEngineTest.java
+        ├── UiLayoutTest.java
         └── WildcardMatcherTest.java
 ```
 
@@ -375,17 +378,18 @@ The `Unsupported JavaFX configuration: classes were loaded from 'unnamed module'
 mvn test
 ```
 
-40 JUnit 5 tests cover the engine and persistence layers, including:
+46 JUnit 5 tests cover the engine, the persistence layer and the results-table layout:
 
 | Suite | Tests | Focus |
 |---|---|---|
-| `SearchEngineTest` | 21 | Query parsing, AND/OR/exclusion semantics, wildcards, `ext:`/`size:`/`path:`/`re:` filters, toggles |
-| `IndexStoreTest` | 8 | Schema creation, upserts, deletes, streaming, FTS rebuild, abort keeping the previous index |
+| `SearchEngineTest` | 22 | Query parsing, AND/OR/exclusion semantics, wildcards, `ext:`/`size:`/`path:`/`re:` filters, toggles, a million-row timing check |
+| `IndexStoreTest` | 11 | Schema creation, upserts, deletes, streaming, FTS rebuild, abort keeping the previous index |
 | `WildcardMatcherTest` | 7 | `*`/`?` translation, escaping, case sensitivity |
 | `FileWatcherTest` | 3 | Event batching and index updates |
+| `UiLayoutTest` | 2 | Row height fits the cell text in both themes; the Name column keeps its width |
 | `DriveMonitorTest` | 1 | Root detection |
 
-Tests run against temporary SQLite databases; they never touch your real index.
+Tests run against temporary SQLite databases; they never touch your real index. `UiLayoutTest` starts the JavaFX toolkit in the test JVM, loads the real window and measures real cells, but opens no window. If the toolkit cannot start, the two tests are skipped instead of failing.
 
 ---
 
@@ -407,7 +411,7 @@ Logs are written to the console through SLF4J simple logging (`-Dorg.slf4j.simpl
 
 ## Known limitations
 
-- **Names and paths only** — file *contents* are not indexed; `file_index_fts` covers the path and name columns.
+- **Names only** — file *contents* and paths are not in the full-text table; `file_index_fts` covers the name column, so path searches stream the table.
 - **One term can use FTS** — OR, wildcard, filter-only and regex queries stream the whole table, which is correct but slower on multi-million-row indexes.
 - **Result list is capped** at 5,000 rows per query regardless of the `Max Results` setting, to keep the JavaFX table responsive.
 - **Directory sizes** are not computed (`—` in the Size column).
