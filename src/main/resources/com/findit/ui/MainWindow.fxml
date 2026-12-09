@@ -35,25 +35,28 @@
 
     <!-- ── Toolbar ──────────────────────────── -->
     <HBox styleClass="tool-bar" alignment="CENTER_LEFT" spacing="6">
-        <ToggleButton fx:id="matchCaseBtn" styleClass="toggle-button" text="Aa" focusTraversable="false">
+        <ToggleButton fx:id="matchCaseBtn" styleClass="toggle-button" text="Aa">
             <tooltip><Tooltip text="Match Case  (Alt+C)"/></tooltip>
         </ToggleButton>
-        <ToggleButton fx:id="wholeWordBtn" styleClass="toggle-button" text="W" focusTraversable="false">
+        <ToggleButton fx:id="wholeWordBtn" styleClass="toggle-button" text="W">
             <tooltip><Tooltip text="Whole Word  (Alt+W)"/></tooltip>
         </ToggleButton>
-        <ToggleButton fx:id="matchPathBtn" styleClass="toggle-button" text="Path" focusTraversable="false">
+        <ToggleButton fx:id="matchPathBtn" styleClass="toggle-button" text="Path">
             <tooltip><Tooltip text="Search in Full Path  (Alt+P)"/></tooltip>
         </ToggleButton>
-        <ToggleButton fx:id="regexBtn" styleClass="toggle-button" text=".*" focusTraversable="false">
+        <ToggleButton fx:id="regexBtn" styleClass="toggle-button" text=".*">
             <tooltip><Tooltip text="Regular Expression  (Alt+R)"/></tooltip>
         </ToggleButton>
         <Region HBox.hgrow="ALWAYS"/>
-        <Label fx:id="indexingSpinner" text="&#x21BB;  Indexing&#x2026;" styleClass="spinner-label"
-               visible="false" managed="false"/>
-        <Button fx:id="reindexBtn" styleClass="reindex-btn" text="&#x21BA;  Re-index" focusTraversable="false">
+        <HBox fx:id="indexingSpinner" styleClass="spinner-box" alignment="CENTER_LEFT"
+              spacing="6" visible="false" managed="false">
+            <Label fx:id="spinnerGlyph" text="&#x21BB;" styleClass="spinner-glyph"/>
+            <Label text="Indexing…" styleClass="spinner-label"/>
+        </HBox>
+        <Button fx:id="reindexBtn" styleClass="reindex-btn" text="&#x21BA;  Re-index">
             <tooltip><Tooltip text="Rebuild the file index from scratch"/></tooltip>
         </Button>
-        <Button fx:id="settingsBtn" styleClass="options-btn" text="&#x2699;" focusTraversable="false">
+        <Button fx:id="settingsBtn" styleClass="options-btn" text="&#x2699;">
             <tooltip><Tooltip text="Options"/></tooltip>
         </Button>
     </HBox>
@@ -62,16 +65,18 @@
     <TableView fx:id="resultTable" VBox.vgrow="ALWAYS" styleClass="results-table"
                tableMenuButtonVisible="false">
         <columns>
-            <TableColumn fx:id="nameCol"  text="Name"          prefWidth="280" minWidth="100"/>
-            <TableColumn fx:id="pathCol"  text="Path"          prefWidth="540" minWidth="100"/>
-            <TableColumn fx:id="sizeCol"  text="Size"          prefWidth="90"  minWidth="60" sortable="true"/>
+            <TableColumn fx:id="nameCol"  text="Name"          prefWidth="460" minWidth="180"/>
+            <TableColumn fx:id="pathCol"  text="Path"          prefWidth="430" minWidth="180"/>
+            <TableColumn fx:id="sizeCol"  text="Size"          prefWidth="85"  minWidth="60" sortable="true"/>
             <TableColumn fx:id="dateCol"  text="Date Modified" prefWidth="165" minWidth="120"/>
         </columns>
         <placeholder>
             <VBox alignment="CENTER" spacing="10">
-                <Label text="&#x2315;" style="-fx-font-size:36px; -fx-text-fill:#1a1a1a;"/>
-                <Label styleClass="table-placeholder" text="Type to search files and folders"/>
-                <Label styleClass="table-placeholder-hint" text="Tip: ext:pdf,docx   size:&gt;10mb   path:D:/docs"/>
+                <Label fx:id="placeholderIcon" text="&#x2315;" styleClass="placeholder-icon"/>
+                <Label fx:id="placeholderTitle" styleClass="table-placeholder"
+                       text="Type to search files and folders"/>
+                <Label fx:id="placeholderHint" styleClass="table-placeholder-hint"
+                       text="Tip: ext:pdf,docx   size:&gt;10mb   path:D:/docs"/>
             </VBox>
         </placeholder>
     </TableView>
@@ -82,7 +87,7 @@
         <Region styleClass="status-sep"/>
         <Label fx:id="resultCountLabel" text="0 results"       styleClass="status-label"/>
         <Region HBox.hgrow="ALWAYS"/>
-        <Label fx:id="stateLabel"       text="Starting&#x2026;" styleClass="status-label-dim"/>
+        <Label fx:id="stateLabel"       text="Starting…" styleClass="status-label-dim"/>
     </HBox>
 
 </VBox>

@@ -1,0 +1,14 @@
+/* ============================================================
+   FindIT — layout shared by every theme. Loaded before dark.css
+   or light.css (see AppTheme).
+
+   Keep result-row geometry here and nowhere else. MainController
+   fixes each row at RESULTS_ROW_HEIGHT, so that height must leave
+   room for .table-cell's vertical padding plus the row font's line
+   height. UiLayoutTest measures the real laid-out cells and fails
+   if the two stop fitting, or if the fixed height grows far past
+   what the cells need.
+   ============================================================ */
+
+.table-row-cell { -fx-font-size: 13px; }
+.table-cell { -fx-padding: 4 10; }

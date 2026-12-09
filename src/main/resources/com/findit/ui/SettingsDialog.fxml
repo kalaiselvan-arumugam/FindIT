@@ -36,15 +36,18 @@
 
             <!-- LEFT NAV -->
             <VBox styleClass="settings-nav" prefWidth="185" minWidth="185" maxWidth="185">
-                <Button fx:id="navGeneral"    styleClass="settings-nav-item, settings-nav-active"
-                        text="   &#x2699;   General"
-                        maxWidth="Infinity" alignment="CENTER_LEFT" focusTraversable="false"/>
+                <Button fx:id="navGeneral" styleClass="settings-nav-item, settings-nav-active"
+                        text="General" maxWidth="Infinity" alignment="CENTER_LEFT">
+                    <graphic><Label text="&#x2699;" styleClass="settings-nav-icon"/></graphic>
+                </Button>
                 <Button fx:id="navExclusions" styleClass="settings-nav-item"
-                        text="   &#x26D4;   Exclusions"
-                        maxWidth="Infinity" alignment="CENTER_LEFT" focusTraversable="false"/>
-                <Button fx:id="navAbout"      styleClass="settings-nav-item"
-                        text="   &#x2139;   About"
-                        maxWidth="Infinity" alignment="CENTER_LEFT" focusTraversable="false"/>
+                        text="Exclusions" maxWidth="Infinity" alignment="CENTER_LEFT">
+                    <graphic><Label text="&#x26D4;" styleClass="settings-nav-icon"/></graphic>
+                </Button>
+                <Button fx:id="navAbout" styleClass="settings-nav-item"
+                        text="About" maxWidth="Infinity" alignment="CENTER_LEFT">
+                    <graphic><Label text="&#x2139;" styleClass="settings-nav-icon"/></graphic>
+                </Button>
                 <Region VBox.vgrow="ALWAYS"/>
             </VBox>
 
@@ -84,14 +87,14 @@
                             <HBox spacing="16" alignment="CENTER_LEFT">
                                 <VBox HBox.hgrow="ALWAYS" spacing="4">
                                     <Label text="Max Results" styleClass="settings-item-label"/>
-                                    <Label text="Maximum number of search results shown" styleClass="settings-item-hint"/>
+                                    <Label text="Maximum number of search results shown (1 – 1,000,000)" styleClass="settings-item-hint"/>
                                 </VBox>
                                 <TextField fx:id="maxResultsField" prefWidth="90" styleClass="settings-field"/>
                             </HBox>
                             <HBox spacing="16" alignment="CENTER_LEFT">
                                 <VBox HBox.hgrow="ALWAYS" spacing="4">
                                     <Label text="Debounce (ms)" styleClass="settings-item-label"/>
-                                    <Label text="Delay after typing before search fires" styleClass="settings-item-hint"/>
+                                    <Label text="Delay after typing before search fires (0 – 5,000)" styleClass="settings-item-hint"/>
                                 </VBox>
                                 <TextField fx:id="debounceField" prefWidth="90" styleClass="settings-field"/>
                             </HBox>
@@ -122,11 +125,14 @@
                             <HBox spacing="16" alignment="CENTER_LEFT">
                                 <VBox HBox.hgrow="ALWAYS" spacing="4">
                                     <Label text="Key Combination" styleClass="settings-item-label"/>
-                                    <Label text="e.g. ALT+SPACE, CTRL+F1" styleClass="settings-item-hint"/>
+                                    <Label text="Click the field, then press the keys you want" styleClass="settings-item-hint"/>
                                 </VBox>
-                                <TextField fx:id="hotkeyComboField" prefWidth="140" styleClass="settings-field"
-                                           promptText="ALT+SPACE"/>
+                                <TextField fx:id="hotkeyComboField" prefWidth="150" styleClass="settings-field"
+                                           promptText="CTRL+SHIFT+F" editable="false"/>
                             </HBox>
+                            <Label fx:id="hotkeyWarnLabel" styleClass="settings-item-warn"
+                                   managed="false" visible="false" wrapText="true"
+                                   text="That combination could not be registered — another application may already own it."/>
 
                             <Separator styleClass="settings-sep"/>
 
@@ -148,7 +154,7 @@
                 <VBox fx:id="pageExclusions" styleClass="settings-page" spacing="16" visible="false" managed="false"
                       style="-fx-padding:26 30;">
                     <Label text="EXCLUDED PATHS" styleClass="settings-section-label"/>
-                    <Label text="Paths matching these prefixes are skipped during indexing and file watching."
+                    <Label text="Paths matching these prefixes are skipped during indexing. One path per line."
                            styleClass="settings-item-hint" wrapText="true"/>
                     <TextArea fx:id="excludePathsArea" VBox.vgrow="ALWAYS"
                               prefRowCount="10" wrapText="false"
@@ -163,13 +169,13 @@
                 <!-- ── PAGE: About ──────────────────────── -->
                 <VBox fx:id="pageAbout" styleClass="settings-page" spacing="16" alignment="TOP_CENTER"
                       visible="false" managed="false" style="-fx-padding:48 32;">
-                    <Label text="FindIT" style="-fx-font-size:32px; -fx-font-weight:bold; -fx-text-fill:#10a37f;"/>
-                    <Label text="Version 1.0" style="-fx-font-size:13px; -fx-text-fill:#666666;"/>
-                    <Label text="High-performance desktop file search" style="-fx-font-size:14px;"/>
+                    <Label text="FindIT" styleClass="about-title"/>
+                    <Label text="Version 1.0" styleClass="about-subtitle"/>
+                    <Label text="High-performance desktop file search" styleClass="about-subtitle"/>
                     <Hyperlink fx:id="githubLink" text="github.com/kalaiselvan-arumugam/FindIT"
-                               style="-fx-text-fill:#10a37f; -fx-border-color:transparent;"/>
-                    <Label text="Inspired by Everything by voidtools" style="-fx-font-size:12px; -fx-text-fill:#666666;"/>
-                    <Label text="Licensed under Apache License 2.0"   style="-fx-font-size:12px; -fx-text-fill:#666666;"/>
+                               styleClass="about-link"/>
+                    <Label text="Inspired by Everything by voidtools" styleClass="about-muted"/>
+                    <Label text="Licensed under Apache License 2.0"   styleClass="about-muted"/>
                 </VBox>
 
             </StackPane>

@@ -67,7 +67,9 @@ public class SearchEngine {
                 List<FileEntry> results = new ArrayList<>(Math.min(1000, 64));
                 final boolean[] previewSent = {false};
 
-                String ftsTerm = extractFtsTerm(query, regexMode);
+                // The trigram index covers names only, so it may narrow the scan
+                // only when every term is matched against the name (not the path).
+                String ftsTerm = query.matchPath() ? null : extractFtsTerm(query, regexMode);
 
                 IndexStore.EntryVisitor visitor = (name, path, size, modified, isDir) -> {
                     if (Thread.currentThread().isInterrupted() || generation.get() != myGen) return false;
@@ -87,8 +89,13 @@ public class SearchEngine {
                     return true;
                 };
 
-                if (ftsTerm != null) indexStore.streamFts(ftsTerm, visitor);
-                else indexStore.streamAll(visitor);
+                if (ftsTerm != null) {
+                    indexStore.streamFts(ftsTerm, visitor);
+                } else {
+                    Prefilter prefilter = buildPrefilter(query, regexMode);
+                    if (prefilter != null) indexStore.streamLike(prefilter.literal(), prefilter.onPath(), visitor);
+                    else indexStore.streamAll(visitor);
+                }
 
                 if (generation.get() == myGen) {
                     final List<FileEntry> full = results;
@@ -108,6 +115,63 @@ public class SearchEngine {
         } catch (IllegalStateException e) {
             r.run();
         }
+    }
+
+    /** A literal fragment every candidate row must contain, and the column to test. */
+    private record Prefilter(String literal, boolean onPath) {}
+
+    /**
+     * Chooses a fragment SQLite can filter on instead of streaming every row
+     * through JDBC. Only a single AND group qualifies: with OR groups no one
+     * fragment is shared by all the alternatives, so narrowing would lose hits.
+     */
+    private Prefilter buildPrefilter(SearchQuery query, boolean regexMode) {
+        if (regexMode || query.orGroups().size() != 1) return null;
+        Prefilter best = null;
+        for (String token : query.orGroups().get(0)) {
+            String term = token.trim();
+            if (term.isEmpty()) continue;
+            String low = term.toLowerCase();
+            if (low.startsWith(REGEX_PREFIX) || low.startsWith("ext:") || low.startsWith("size:")) continue;
+            boolean onPath = query.matchPath();
+            if (low.startsWith("path:")) {
+                onPath = true;
+                term = term.substring(5).trim();
+            }
+            String[] parts = (onPath && term.indexOf(',') >= 0) ? term.split(",") : new String[]{term};
+            for (String part : parts) {
+                String literal = longestLiteral(part.trim());
+                if (literal == null) continue;
+                // SQLite LIKE folds ASCII case only; a non-ASCII case-insensitive
+                // term could match in Java but not in SQL, so leave that to a scan.
+                if (!isAscii(literal) && !query.matchCase()) continue;
+                if (best == null || literal.length() > best.literal().length())
+                    best = new Prefilter(literal, onPath);
+            }
+        }
+        return best;
+    }
+
+    /** Longest run of characters not covered by a wildcard (at least 2 chars). */
+    private static String longestLiteral(String pattern) {
+        String best = null;
+        StringBuilder run = new StringBuilder();
+        for (int i = 0; i <= pattern.length(); i++) {
+            char c = i < pattern.length() ? pattern.charAt(i) : '*';
+            if (c == '*' || c == '?') {
+                if (run.length() >= 2 && (best == null || run.length() > best.length()))
+                    best = run.toString();
+                run.setLength(0);
+            } else {
+                run.append(c);
+            }
+        }
+        return best;
+    }
+
+    private static boolean isAscii(String s) {
+        for (int i = 0; i < s.length(); i++) if (s.charAt(i) >= 128) return false;
+        return true;
     }
 
     private String extractFtsTerm(SearchQuery query, boolean regexMode) {

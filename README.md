@@ -49,7 +49,8 @@ FindIT keeps an index of every file and folder on your drives and answers typed 
 - **Case, whole-word, path and regex toggles**, plus the query prefixes below.
 - **Sortable columns** — Name, Path, Size, Date Modified.
 - **Context actions** — open, open containing folder, copy path, copy name.
-- **Result cap** — the status bar shows the match count and elapsed time, and marks the list as `(capped)` when it hits the 5,000-row UI limit.
+- **Result cap** — the status bar shows the match count and elapsed time, and marks the list as `(capped)` when it hits the 5,000-row UI limit, or `index still building` while a scan is running.
+- **Honest empty state** — a zero-hit search says which query matched nothing instead of showing the generic prompt.
 
 ### Interface
 - Frameless dark/light window with custom title bar (drag, double-click to maximise).
@@ -150,9 +151,19 @@ re:^20\d\d-\d\d-\d\d.*\.log$    date-prefixed logs
 
 ## Keyboard and mouse
 
+FindIT is keyboard-first: type, arrow down, Enter.
+
 | Input | Action |
 |---|---|
 | Type in the search field | Search after the debounce interval |
+| Type anywhere in the window | Any printable key focuses the search field and starts a query |
+| `Ctrl+F` | Focus the search field and select the current query |
+| `Esc` | Clear the query and return to the field |
+| `↓` (in the field) | Move focus into the results and select the first row |
+| `Enter` (in the field) | Open the top result |
+| `Enter` (in the table) | Open the selected row |
+| `↑` (at the top row) | Return to the search field |
+| `Tab` | Move between the field, the four toggles, Re-index, Options and the results |
 | `Alt+C` | Toggle Match Case |
 | `Alt+W` | Toggle Whole Word |
 | `Alt+P` | Toggle Search in Full Path |
@@ -162,6 +173,8 @@ re:^20\d\d-\d\d-\d\d.*\.log$    date-prefixed logs
 | Right-click a row | Open / Open Containing Folder / Copy Path / Copy Name |
 | Double-click the title bar | Maximise or restore |
 | Click ✕ | Exit (or hide to the tray when **Start Minimized** is on) |
+
+In the settings dialog, `Esc` cancels and `Enter` saves.
 
 ---
 
@@ -177,9 +190,11 @@ Open the gear button in the toolbar. Values are stored in the Java preferences n
 | Debounce (ms) | `150` | Delay after the last keystroke before a search fires. |
 | Real-Time Watching | on | Watches index roots for create/delete/modify events. When off, the index only changes on a manual re-index. |
 | Enable Global Hotkey | on | Registers the system-wide shortcut. |
-| Key Combination | `CTRL+SHIFT+F` | Modifiers `CTRL`/`ALT`/`SHIFT`/`WIN` plus a key — a letter, digit, `SPACE`, `ENTER`, `TAB`, `ESC`, `F1`–`F12`. |
+| Key Combination | `CTRL+SHIFT+F` | Click the field and press the keys you want; at least one modifier (`CTRL`/`ALT`/`SHIFT`/`WIN`) plus a letter, digit, `SPACE`, `ENTER`, `TAB`, `ESC` or `F1`–`F12`. |
 | Start Minimized | off | Launches straight to the system tray instead of showing the window. |
 | Excluded Paths | empty | Prefixes skipped during scans, one per line in the dialog (stored comma-separated). |
+
+Invalid numbers are rejected rather than silently ignored: the field turns red, the dialog stays open, and nothing is saved. If the hotkey cannot be registered because another application owns it, a warning appears and the dialog stays open so you can choose another combination.
 
 There is also an `indexRoots` preference (comma-separated list) that is not yet exposed in the dialog. It narrows **which roots the watcher registers**; a full re-index still walks every detected drive.
 
@@ -234,7 +249,7 @@ graph TD
 | `findit-hotkey` | Windows message poll for the registered global hotkey. |
 | `CompletableFuture` pool | Native icon extraction per file extension. |
 
-Only one thread ever touches the SQLite connection: every `IndexStore` method is `synchronized`, and the search writer streams rows through a visitor instead of building a list of millions of objects.
+`IndexStore` keeps two connections. Writes (indexing, watcher events) share one connection guarded by a monitor; searches use a second read-only connection, so WAL lets a query keep answering from the last committed index while a rebuild is staged in the write transaction. The search writer streams rows through a visitor instead of building a list of millions of objects.
 
 ---
 
@@ -252,25 +267,25 @@ CREATE TABLE file_index (
     modified INTEGER,          -- epoch millis
     is_dir   INTEGER NOT NULL DEFAULT 0
 );
-CREATE INDEX idx_name ON file_index(name COLLATE NOCASE);
-
 CREATE VIRTUAL TABLE file_index_fts USING fts5(
-    path, name,
+    name,
     content='file_index', content_rowid='rowid',
     tokenize='trigram'
 );
 ```
 
 - The FTS table is an **external-content** table over `file_index`, kept in sync by `AFTER INSERT`, `AFTER DELETE` and `AFTER UPDATE` triggers.
-- The connection runs with `journal_mode=WAL`, `synchronous=NORMAL`, a 64 MB page cache, `temp_store=MEMORY` and a 256 MB mmap window — chosen for fast bulk writes without risking corruption on power loss.
-- `path` is the primary key, so re-indexing a file updates the existing row rather than duplicating it.
+- Only `name` is indexed. Paths average ~120 characters in a real index versus ~20 for a name, so indexing both made the trigram table several times larger and roughly tripled the rebuild: measured on 500k synthetic rows, `path, name` took 14–36 s and produced a 320 MB file, `name` alone took 6–10 s and produced 170 MB.
+- The connection runs with `journal_mode=WAL`, `synchronous=NORMAL`, a 64 MB page cache, `temp_store=MEMORY` and a 1 GB mmap window — chosen for fast bulk writes without risking corruption on power loss.
+- `path` is the primary key, so re-indexing a file updates the existing row rather than duplicating it. The old `idx_name` index was dropped: nothing queried by name prefix, and its maintenance was pure cost.
 
 ### Full rebuild
 
-1. `beginRebuild()` opens one write transaction, drops the three FTS triggers and empties `file_index`.
+1. `beginRebuild()` opens one write transaction, drops the three FTS triggers, then **drops and recreates** `file_index` and the FTS table instead of deleting two million rows one at a time. DDL is transactional in SQLite, so the rollback path is unchanged.
 2. `walkFileTree` streams entries and every 20,000 records calls `insertBatch()`, which executes a JDBC batch inside that same transaction. Heap use is bounded by the batch, not by the number of files.
 3. On completion `finishRebuild()` runs `INSERT INTO file_index_fts(file_index_fts) VALUES('rebuild')` — one linear pass over the table — commits, and restores the triggers.
 4. If the scan was cancelled, `abortRebuild()` rolls back, so the old index is never left half-written.
+5. A rebuild that replaces the old path+name FTS table runs `VACUUM` once afterwards, returning the freed pages to the filesystem.
 
 Incremental work (a new drive, or a watcher event) uses `upsertBatch()`/`upsert()` instead, committing in small transactions so the triggers keep FTS current.
 
@@ -278,7 +293,10 @@ Incremental work (a new drive, or a watcher event) uses `upsertBatch()`/`upsert(
 
 1. The raw query is tokenised (quotes respected, `|` splitting OR groups) and `!term` tokens are pulled out as exclusions.
 2. Each remaining term is compiled **once** into a `CompiledTerm`: regex, wildcard pattern, extension pattern, size filter or literal.
-3. `extractFtsTerm()` decides whether the query can use FTS. It does so only for a single OR group containing one plain term of at least 3 characters with no wildcards, filters or `re:` prefix. Otherwise `streamAll()` scans the table.
+3. The access path is chosen in order of cost:
+   - `streamFts()` when there is a single AND group holding a plain term of at least 3 characters and path matching is off — the trigram index only covers names, so it may only narrow name searches.
+   - `streamLike()` otherwise: the longest literal run of the query (at least 2 characters, wildcards stripped) becomes a `LIKE '%…%'` filter, so SQLite does the scan in C and only matching rows cross the JDBC boundary. This is what makes 1–2 character queries and `*.pdf` fast.
+   - `streamAll()` for regex, exclusions-only queries and OR groups, where no single fragment is shared by every alternative.
 4. Rows stream through a visitor that applies the matcher and stops as soon as the result limit is reached or a newer query supersedes the current one.
 5. The first 20 hits are delivered early for instant feedback; the final list and elapsed time follow.
 

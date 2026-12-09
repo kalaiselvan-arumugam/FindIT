@@ -8,6 +8,8 @@ import com.sun.jna.platform.win32.User32;
 import com.sun.jna.platform.win32.WinUser;
 
 import java.awt.event.KeyEvent;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Registers and manages a global hotkey using JNA (Windows only).
@@ -36,31 +38,43 @@ public class GlobalHotkeyManager {
         this.onActivate = onActivate;
     }
 
-    /** Register (or re-register) the hotkey from settings. */
-    public void apply() {
+    /**
+     * Register (or re-register) the hotkey from settings.
+     *
+     * @return true when the requested state was achieved (registered, disabled, or
+     *         the platform has no hotkey support); false when registration was
+     *         attempted and rejected — usually because another app owns the combo.
+     */
+    public boolean apply() {
         unregister();
-        if (!IS_WINDOWS) return;
-        if (!Settings.get().hotkeyEnabled()) return;
+        if (!IS_WINDOWS) return true;
+        if (!Settings.get().hotkeyEnabled()) return true;
 
         String combo = Settings.get().hotkeyCombo();
         int[] modVk = parseCombo(combo);
         if (modVk == null) {
             LOG.warn("Cannot parse hotkey combo: {}", combo);
-            return;
+            return false;
         }
+
+        final boolean[] registered = {false};
+        final CountDownLatch ready = new CountDownLatch(1);
 
         running = true;
         pollThread = new Thread(() -> {
+            boolean ok = false;
             try {
-                boolean ok = User32.INSTANCE.RegisterHotKey(null, HOTKEY_ID, modVk[0], modVk[1]);
+                ok = User32.INSTANCE.RegisterHotKey(null, HOTKEY_ID, modVk[0], modVk[1]);
                 if (!ok) {
                     LOG.warn("RegisterHotKey failed for {} — key may be in use by another app", combo);
-                    return;
                 }
             } catch (Exception e) {
                 LOG.warn("RegisterHotKey error: {}", e.getMessage());
-                return;
+            } finally {
+                registered[0] = ok;
+                ready.countDown();
             }
+            if (!ok) return;
             LOG.info("Global hotkey registered: {}", combo);
 
             WinUser.MSG msg = new WinUser.MSG();
@@ -88,6 +102,14 @@ public class GlobalHotkeyManager {
         }, "findit-hotkey");
         pollThread.setDaemon(true);
         pollThread.start();
+
+        // Only the registering thread can pump WM_HOTKEY, so let it report back briefly.
+        try {
+            ready.await(600, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        return registered[0];
     }
 
     public void unregister() {

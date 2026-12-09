@@ -113,6 +113,16 @@ class SearchEngineTest {
         var r = searchSync("tmp", false, false, true, false);
         assertEquals(1, r.size());
     }
+    @Test void shortQueryStillFindsSubstrings() throws Exception {
+        // Below the trigram minimum these go through the SQL LIKE prefilter.
+        var r = searchSync("mp", false, false, false, false);
+        assertEquals(1, r.size());
+        assertEquals("temp_file.txt", r.get(0).name());
+
+        var byPath = searchSync("ph", false, false, true, false);
+        assertEquals(2, byPath.size());
+    }
+
     @Test void emptyQueryReturnsEmpty() throws Exception {
         var r = searchSync("", false, false, false, false);
         assertTrue(r.isEmpty());

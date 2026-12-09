@@ -107,6 +107,38 @@ class IndexStoreTest {
         assertEquals(List.of("fresh.txt"), fresh);
     }
 
+    @Test void rebuildMigratesLegacyPathIndex() throws Exception {
+        File db = File.createTempFile("findit_legacy_", ".db");
+        db.deleteOnExit();
+        String url = "jdbc:sqlite:" + db.getAbsolutePath();
+        try (java.sql.Connection c = java.sql.DriverManager.getConnection(url);
+             java.sql.Statement s = c.createStatement()) {
+            s.execute("CREATE TABLE file_index (path TEXT PRIMARY KEY, name TEXT NOT NULL,"
+                    + " size INTEGER, modified INTEGER, is_dir INTEGER NOT NULL DEFAULT 0)");
+            s.execute("CREATE VIRTUAL TABLE file_index_fts USING fts5(path, name,"
+                    + " content='file_index', content_rowid='rowid', tokenize='trigram')");
+            s.execute("INSERT INTO file_index VALUES('/reports/note.txt','note.txt',1,1,0)");
+            s.execute("INSERT INTO file_index_fts(file_index_fts) VALUES('rebuild')");
+        }
+
+        IndexStore legacy = new IndexStore(url);
+        legacy.beginRebuild();
+        legacy.insertBatch(List.of(new FileEntry("report.pdf", "/docs/report.pdf", 1, 2L, false)));
+        legacy.finishRebuild();
+
+        assertEquals(1, legacy.count());
+        java.util.List<String> hits = new java.util.ArrayList<>();
+        // Names are still searchable…
+        legacy.streamFts("report", (name, path, size, modified, isDir) -> { hits.add(name); return true; });
+        assertEquals(List.of("report.pdf"), hits);
+        // …and the oversized path column is gone.
+        hits.clear();
+        legacy.streamFts("reports", (name, path, size, modified, isDir) -> { hits.add(name); return true; });
+        assertEquals(List.of(), hits);
+        legacy.close();
+        db.delete();
+    }
+
     @Test void abortRebuildKeepsPreviousIndex() {
         store.save(List.of(new FileEntry("keep.txt", "/keep/keep.txt", 1, 1L, false)));
 
@@ -116,6 +148,41 @@ class IndexStoreTest {
 
         assertEquals(1, store.count());
         assertEquals("/keep/keep.txt", store.load().get(0).path());
+    }
+
+    @Test void ftsIndexesNamesOnly() {
+        // Guards two regressions at once: the FTS join must not throw (a bad
+        // alias silently fell back to a full scan) and the trigram index must
+        // cover the name column only, so a path-only match is not returned.
+        store.save(List.of(new FileEntry("note.txt", "/reports/note.txt", 1, 1L, false)));
+        java.util.List<String> hits = new java.util.ArrayList<>();
+        store.streamFts("report", (name, path, size, modified, isDir) -> { hits.add(name); return true; });
+        assertEquals(List.of(), hits);
+
+        hits.clear();
+        store.streamFts("note", (name, path, size, modified, isDir) -> { hits.add(name); return true; });
+        assertEquals(List.of("note.txt"), hits);
+    }
+
+    @Test void streamLikeFiltersByNameOrPath() {
+        store.save(List.of(
+                new FileEntry("report.pdf", "/docs/report.pdf", 1, 1L, false),
+                new FileEntry("budget.xlsx", "/docs/budget.xlsx", 2, 2L, false),
+                new FileEntry("note.txt", "/reports/note.txt", 3, 3L, false)));
+
+        java.util.List<String> byName = new java.util.ArrayList<>();
+        store.streamLike("report", false, (name, path, size, modified, isDir) -> { byName.add(name); return true; });
+        assertEquals(List.of("report.pdf"), byName);
+
+        java.util.List<String> byPath = new java.util.ArrayList<>();
+        store.streamLike("reports", true, (name, path, size, modified, isDir) -> { byPath.add(name); return true; });
+        assertEquals(List.of("note.txt"), byPath);
+
+        // '%' and '_' in the term are literals, not wildcards.
+        store.save(List.of(new FileEntry("100%_done.txt", "/x/100%_done.txt", 4, 4L, false)));
+        java.util.List<String> literal = new java.util.ArrayList<>();
+        store.streamLike("%_", false, (name, path, size, modified, isDir) -> { literal.add(name); return true; });
+        assertEquals(List.of("100%_done.txt"), literal);
     }
 
     @Test void deleteUnderRemovesSubtree() {

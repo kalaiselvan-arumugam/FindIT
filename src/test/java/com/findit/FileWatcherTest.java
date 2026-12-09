@@ -38,16 +38,28 @@ class FileWatcherTest {
         if (tempDb != null) tempDb.delete();
     }
 
+    /** Watch events are asynchronous; poll instead of assuming a fixed delay. */
+    private static boolean await(java.util.function.BooleanSupplier condition) throws InterruptedException {
+        long deadline = System.currentTimeMillis() + 10_000;
+        while (System.currentTimeMillis() < deadline) {
+            if (condition.getAsBoolean()) return true;
+            Thread.sleep(100);
+        }
+        return condition.getAsBoolean();
+    }
+
+    private boolean indexed(String name) {
+        return store.load().stream().anyMatch(e -> e.name().equals(name));
+    }
+
     @Test
     void createFileIsIndexed() throws Exception {
         watcher.start(List.of(watchDir.toString()));
         Thread.sleep(300);
         Path f = watchDir.resolve("hello.txt");
         Files.writeString(f, "hi");
-        Thread.sleep(2000);
+        assertTrue(await(() -> indexed("hello.txt")), "hello.txt should be in index");
         assertTrue(store.count() >= 1, "expected at least the new file indexed");
-        assertTrue(store.load().stream().anyMatch(e -> e.name().equals("hello.txt")),
-                "hello.txt should be in index");
     }
 
     @Test
@@ -56,27 +68,24 @@ class FileWatcherTest {
         Thread.sleep(300);
         Path f = watchDir.resolve("todelete.txt");
         Files.writeString(f, "hi");
-        Thread.sleep(2000);
-        assertTrue(store.load().stream().anyMatch(e -> e.name().equals("todelete.txt")),
-                "file should be indexed after creation");
+        assertTrue(await(() -> indexed("todelete.txt")), "file should be indexed after creation");
         Files.delete(f);
-        Thread.sleep(2000);
-        assertFalse(store.load().stream().anyMatch(e -> e.name().equals("todelete.txt")),
-                "deleted file should be removed from index");
+        assertTrue(await(() -> !indexed("todelete.txt")), "deleted file should be removed from index");
     }
 
     @Test
     void deleteDirectoryRemovesSubtree() throws Exception {
+        watcher.start(List.of(watchDir.toString()));
+        Thread.sleep(300);
         Path sub = watchDir.resolve("subdir");
         Files.createDirectories(sub);
         Files.writeString(sub.resolve("inner.txt"), "x");
-        watcher.start(List.of(watchDir.toString()));
-        Thread.sleep(2000);
+        assertTrue(await(() -> store.load().stream().anyMatch(e -> e.path().contains("inner.txt"))),
+                "inner.txt should be indexed first");
         Files.walk(sub).sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
             try { Files.deleteIfExists(p); } catch (Exception ignored) {}
         });
-        Thread.sleep(2000);
-        assertFalse(store.load().stream().anyMatch(e -> e.path().contains("inner.txt")),
+        assertTrue(await(() -> store.load().stream().noneMatch(e -> e.path().contains("inner.txt"))),
                 "files under deleted dir should be removed");
     }
 }

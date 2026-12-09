@@ -8,7 +8,11 @@ import com.findit.ui.SettingsController;
 import com.findit.util.GlobalHotkeyManager;
 import com.findit.util.Settings;
 import javafx.application.Platform;
+import javafx.animation.Animation;
+import javafx.animation.Interpolator;
 import javafx.animation.PauseTransition;
+import javafx.animation.RotateTransition;
+import javafx.beans.binding.Bindings;
 import javafx.collections.FXCollections;
 import javafx.collections.ObservableList;
 import javafx.collections.transformation.SortedList;
@@ -20,7 +24,9 @@ import javafx.scene.image.Image;
 import javafx.scene.image.ImageView;
 import javafx.scene.input.Clipboard;
 import javafx.scene.input.ClipboardContent;
+import javafx.scene.input.KeyCode;
 import javafx.scene.input.KeyCombination;
+import javafx.scene.input.KeyEvent;
 import javafx.stage.Modality;
 import javafx.stage.Stage;
 import javafx.util.Duration;
@@ -59,7 +65,7 @@ public class MainController {
     @FXML private Button minimizeBtn;
     @FXML private Button maximizeBtn;
     @FXML private Button closeBtn;
-    @FXML private Label indexingSpinner;
+    @FXML private javafx.scene.layout.HBox indexingSpinner;
     @FXML private TableView<FileEntry> resultTable;
     @FXML private TableColumn<FileEntry, String> nameCol;
     @FXML private TableColumn<FileEntry, String> pathCol;
@@ -68,6 +74,9 @@ public class MainController {
     @FXML private Label indexCountLabel;
     @FXML private Label resultCountLabel;
     @FXML private Label stateLabel;
+    @FXML private Label placeholderTitle;
+    @FXML private Label placeholderHint;
+    @FXML private Label spinnerGlyph;
 
     // ── Engine refs ───────────────────────────────────────────────────────────
     private FileIndexer fileIndexer;
@@ -92,10 +101,24 @@ public class MainController {
                     }
             );
     private static final java.util.Set<String> ICON_LOADING = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    /** Extensions the shell has no icon for — stops the lookup being retried on every scroll. */
+    private static final java.util.Set<String> ICON_MISSES = java.util.concurrent.ConcurrentHashMap.newKeySet();
+
+    /**
+     * Height of one results row. base.css sets the cell padding and the row font;
+     * the cell needs that padding plus one line of text, so 30 leaves slack.
+     * UiLayoutTest measures the real cells and fails if a bigger padding no
+     * longer fits, or if this height grows far past what the text needs.
+     */
+    static final double RESULTS_ROW_HEIGHT = 30;
+
+    private static final String PLACEHOLDER_TITLE = "Type to search files and folders";
+    private static final String PLACEHOLDER_HINT = "Tip: ext:pdf,docx   size:>10mb   path:D:/docs";
 
     // ── Other refs ────────────────────────────────────────────────────────────
     private Stage primaryStage;
     private Scene scene;
+    private RotateTransition spinnerRotation;
     // Title bar drag support
     private double dragOffsetX, dragOffsetY;
 
@@ -113,6 +136,7 @@ public class MainController {
         this.searchEngine = searchEngine;
         this.indexStore   = indexStore;
         this.hotkeyManager = hotkeyManager;
+        bindTitleBarState();
         wireEngine();
     }
 
@@ -185,7 +209,7 @@ public class MainController {
                 if (empty || item == null) {
                     setText(null);
                     setGraphic(null);
-                    setStyle("");
+                    applyDirClass(this, false);
                     return;
                 }
                 int idx = getIndex();
@@ -197,15 +221,19 @@ public class MainController {
 
                 FileEntry e = getTableView().getItems().get(idx);
                 setText(item);
+                applyDirClass(this, e.isDirectory());
 
                 if (!com.findit.util.Settings.get().showIcons()) {
                     setGraphic(null);
-                    setStyle(e.isDirectory() ? "-fx-text-fill: #60A5FA; -fx-font-weight: bold;" : "");
                     return;
                 }
 
                 String ext = getExtension(e.name());
                 String key = e.isDirectory() ? ":DIR:" : ext;
+                if (ICON_MISSES.contains(key)) {
+                    setGraphic(null);
+                    return;
+                }
                 Image cached = ICON_CACHE.get(key);
 
                 if (cached != null) {
@@ -219,55 +247,73 @@ public class MainController {
                                 ICON_LOADING.remove(key);
                                 javafx.application.Platform.runLater(() -> {
                                     int currentIdx = getIndex();
+                                    if (icon == null) {
+                                        ICON_MISSES.add(key);
+                                        return;
+                                    }
                                     if (getTableView() != null && currentIdx >= 0 && currentIdx < getTableView().getItems().size()
                                             && getTableView().getItems().get(currentIdx) == e) {
-                                        if (icon != null) {
-                                            imageView.setImage(icon);
-                                            setGraphic(imageView);
-                                        }
+                                        imageView.setImage(icon);
+                                        setGraphic(imageView);
                                     }
                                 });
                             });
                     }
                 }
 
-                setStyle(e.isDirectory() ? "-fx-text-fill: #dcdcaa;" : "");
             }
         });
 
-        pathCol.setCellFactory(col -> new TableCell<>() {
-            @Override protected void updateItem(String item, boolean empty) {
-                super.updateItem(item, empty);
-                setText(empty || item == null ? null : item);
-                setStyle(empty ? "" : "-fx-text-fill: #3A3A5C;");
-            }
+        pathCol.setCellFactory(col -> {
+            TableCell<FileEntry, String> cell = new TableCell<>() {
+                @Override protected void updateItem(String item, boolean empty) {
+                    super.updateItem(item, empty);
+                    setText(empty || item == null ? null : item);
+                }
+            };
+            cell.getStyleClass().add("path-cell");
+            return cell;
         });
 
-        sizeCol.setCellFactory(col -> new TableCell<>() {
-            @Override protected void updateItem(Long item, boolean empty) {
-                super.updateItem(item, empty);
-                if (empty || item == null) { setText(null); return; }
-                int idx = getIndex();
-                if (idx < 0 || getTableView() == null || idx >= getTableView().getItems().size()) { setText(null); return; }
-                FileEntry e = getTableView().getItems().get(idx);
-                setText(e.formattedSize());
-                setStyle("-fx-alignment: CENTER_RIGHT; -fx-text-fill: #2E2E52;");
-            }
+        sizeCol.setCellFactory(col -> {
+            TableCell<FileEntry, Long> cell = new TableCell<>() {
+                @Override protected void updateItem(Long item, boolean empty) {
+                    super.updateItem(item, empty);
+                    if (empty || item == null) { setText(null); return; }
+                    int idx = getIndex();
+                    if (idx < 0 || getTableView() == null || idx >= getTableView().getItems().size()) { setText(null); return; }
+                    FileEntry e = getTableView().getItems().get(idx);
+                    setText(e.formattedSize());
+                }
+            };
+            cell.getStyleClass().add("size-cell");
+            return cell;
         });
 
-        dateCol.setCellFactory(col -> new TableCell<>() {
-            private final SimpleDateFormat fmt = new SimpleDateFormat("dd MMM yyyy HH:mm");
-            @Override protected void updateItem(Long item, boolean empty) {
-                super.updateItem(item, empty);
-                setText(empty || item == null || item == 0 ? null : fmt.format(new Date(item)));
-                setStyle(empty ? "" : "-fx-text-fill: #2E2E52;");
-            }
+        dateCol.setCellFactory(col -> {
+            TableCell<FileEntry, Long> cell = new TableCell<>() {
+                private final SimpleDateFormat fmt = new SimpleDateFormat("dd MMM yyyy HH:mm");
+                @Override protected void updateItem(Long item, boolean empty) {
+                    super.updateItem(item, empty);
+                    setText(empty || item == null || item == 0 ? null : fmt.format(new Date(item)));
+                }
+            };
+            cell.getStyleClass().add("date-cell");
+            return cell;
         });
 
         // Bind sorted list to table
         SortedList<FileEntry> sorted = new SortedList<>(results);
         sorted.comparatorProperty().bind(resultTable.comparatorProperty());
         resultTable.setItems(sorted);
+
+        // A fixed row height lets the virtual flow reuse a screenful of cells
+        // instead of measuring one per result: filling 5,000 rows no longer
+        // stalls the UI thread building ~20,000 cells.
+        resultTable.setFixedCellSize(RESULTS_ROW_HEIGHT);
+        // Share the window width in proportion to the columns instead of pinning
+        // them at their pref widths, so the name column grows on a wide window.
+        resultTable.setColumnResizePolicy(TableView.CONSTRAINED_RESIZE_POLICY_ALL_COLUMNS);
 
         // Double-click to open
         resultTable.setRowFactory(tv -> {
@@ -325,6 +371,7 @@ public class MainController {
                 if (debounce != null) debounce.stop();
                 results.clear();
                 resultCountLabel.setText("0 results");
+                showPlaceholder(PLACEHOLDER_TITLE, PLACEHOLDER_HINT);
             } else {
                 scheduleSearch();
             }
@@ -336,6 +383,13 @@ public class MainController {
         int debounceMs = Settings.get().debounceMs();
         debounce = new PauseTransition(Duration.millis(debounceMs));
         debounce.setOnFinished(e -> runSearch());
+
+        if (spinnerGlyph != null) {
+            spinnerRotation = new RotateTransition(Duration.millis(900), spinnerGlyph);
+            spinnerRotation.setByAngle(360);
+            spinnerRotation.setCycleCount(Animation.INDEFINITE);
+            spinnerRotation.setInterpolator(Interpolator.LINEAR);
+        }
 
         reindexBtn.setOnAction(e -> {
             setSpinner(true);
@@ -384,9 +438,20 @@ public class MainController {
                 limit,
                 (found, duration) -> Platform.runLater(() -> {
                     results.setAll(found);
+
+                    StringBuilder note = new StringBuilder();
+                    if (found.size() >= limit) note.append(" (capped)");
+                    if (fileIndexer != null && fileIndexer.isIndexing()) note.append(" · index still building");
+
                     resultCountLabel.setText(String.format("%,d result%s (%,d ms)",
-                            found.size(), found.size() == 1 ? "" : "s", duration)
-                            + (found.size() >= limit ? " (capped)" : ""));
+                            found.size(), found.size() == 1 ? "" : "s", duration) + note);
+
+                    if (found.isEmpty()) {
+                        showPlaceholder("No matches for \u201C" + shorten(query) + "\u201D",
+                                "Try fewer terms, or switch off a filter with Alt+C / Alt+W / Alt+P / Alt+R");
+                    } else {
+                        showPlaceholder(PLACEHOLDER_TITLE, PLACEHOLDER_HINT);
+                    }
                 }));
     }
 
@@ -411,14 +476,68 @@ public class MainController {
     // ── Keyboard shortcuts ────────────────────────────────────────────────────
 
     private void setupKeyboardShortcuts() {
-        // Alt+C, Alt+W, Alt+P, Alt+R for toggles
         searchField.sceneProperty().addListener((obs, o, scene) -> {
             if (scene == null) return;
+
+            // Alt+C/W/P/R toggle the search modes
             scene.getAccelerators().put(KeyCombination.valueOf("Alt+C"), () -> matchCaseBtn.setSelected(!matchCaseBtn.isSelected()));
             scene.getAccelerators().put(KeyCombination.valueOf("Alt+W"), () -> wholeWordBtn.setSelected(!wholeWordBtn.isSelected()));
             scene.getAccelerators().put(KeyCombination.valueOf("Alt+P"), () -> matchPathBtn.setSelected(!matchPathBtn.isSelected()));
             scene.getAccelerators().put(KeyCombination.valueOf("Alt+R"), () -> regexBtn.setSelected(!regexBtn.isSelected()));
+
+            scene.getAccelerators().put(KeyCombination.valueOf("Shortcut+F"), () -> {
+                searchField.requestFocus();
+                searchField.selectAll();
+            });
+            scene.getAccelerators().put(KeyCombination.valueOf("ESCAPE"), () -> {
+                if (!searchField.getText().isEmpty()) searchField.clear();
+                searchField.requestFocus();
+            });
+
+            // Type anywhere to search — the core loop of a launcher.
+            scene.addEventFilter(KeyEvent.KEY_TYPED, e -> {
+                String typed = e.getCharacter();
+                if (typed == null || typed.isEmpty() || KeyEvent.CHAR_UNDEFINED.equals(typed)) return;
+                if (e.isControlDown() || e.isAltDown() || e.isMetaDown()) return;
+                if (e.getTarget() instanceof TextInputControl || e.getTarget() instanceof ComboBoxBase) return;
+                if (typed.charAt(0) < 0x20) return;
+                searchField.requestFocus();
+                searchField.appendText(typed);
+                e.consume();
+            });
         });
+
+        // Down jumps into the results, Enter opens the top hit.
+        searchField.setOnKeyPressed(e -> {
+            if (e.getCode() == KeyCode.DOWN) {
+                if (!resultTable.getItems().isEmpty()) {
+                    resultTable.requestFocus();
+                    resultTable.getSelectionModel().selectFirst();
+                    resultTable.getFocusModel().focus(0);
+                    e.consume();
+                }
+            } else if (e.getCode() == KeyCode.ENTER) {
+                FileEntry first = resultTable.getItems().isEmpty() ? null : resultTable.getItems().get(0);
+                if (first != null) {
+                    openEntry(first);
+                    e.consume();
+                }
+            }
+        });
+
+        resultTable.setOnKeyPressed(e -> {
+            if (e.getCode() == KeyCode.ENTER) {
+                FileEntry selected = resultTable.getSelectionModel().getSelectedItem();
+                if (selected != null) {
+                    openEntry(selected);
+                    e.consume();
+                }
+            } else if (e.getCode() == KeyCode.UP && resultTable.getSelectionModel().getSelectedIndex() <= 0) {
+                searchField.requestFocus();
+                e.consume();
+            }
+        });
+
         // Toggle buttons trigger re-search
         for (ToggleButton btn : List.of(matchCaseBtn, wholeWordBtn, matchPathBtn, regexBtn)) {
             btn.selectedProperty().addListener((obs, o, n) -> runSearch());
@@ -485,6 +604,35 @@ public class MainController {
         Platform.runLater(() -> {
             indexingSpinner.setVisible(visible);
             indexingSpinner.setManaged(visible);
+            if (spinnerRotation == null) return;
+            if (visible) spinnerRotation.play();
+            else spinnerRotation.stop();
         });
+    }
+
+    // ── Placeholder / styling helpers ─────────────────────────────────────────
+
+    private void showPlaceholder(String title, String hint) {
+        if (placeholderTitle != null) placeholderTitle.setText(title);
+        if (placeholderHint != null) placeholderHint.setText(hint);
+    }
+
+    private static String shorten(String text) {
+        String t = text == null ? "" : text.strip();
+        return t.length() <= 42 ? t : t.substring(0, 41) + "\u2026";
+    }
+
+    /** Directory rows are tinted through a style class so the colour follows the theme. */
+    private static void applyDirClass(javafx.scene.Node node, boolean isDirectory) {
+        boolean has = node.getStyleClass().contains("dir-name");
+        if (isDirectory && !has) node.getStyleClass().add("dir-name");
+        else if (!isDirectory && has) node.getStyleClass().remove("dir-name");
+    }
+
+    /** Mirrors the maximise/restore state on the title-bar button. */
+    private void bindTitleBarState() {
+        if (maximizeBtn == null || primaryStage == null) return;
+        maximizeBtn.textProperty().bind(Bindings.when(primaryStage.maximizedProperty())
+                .then("\u25A2").otherwise("\u25A1"));
     }
 }
